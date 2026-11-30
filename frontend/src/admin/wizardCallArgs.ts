@@ -47,7 +47,16 @@ export function flattenBagSchema(
   schema: Record<string, SchemaNode>,
   values?: Record<string, unknown>,
 ): Record<string, SchemaNode> {
-  if (!isBagCall(call)) return schema
+  // one_by_params / page_list 始终尝试摊平；named_args 仅当恰好一个袋带 properties
+  if (!isBagCall(call) && call !== 'named_args') return schema
+  if (call === 'named_args') {
+    const bagsWithProps = BAG_PARAM_NAMES.filter((bag) => {
+      const node = schema[bag]
+      if (!node || node.type !== 'object') return false
+      return !!node.properties && Object.keys(node.properties).length > 0
+    })
+    if (bagsWithProps.length !== 1) return schema
+  }
   const out: Record<string, SchemaNode> = { ...schema }
   for (const bag of BAG_PARAM_NAMES) {
     const node = out[bag]

@@ -114,6 +114,8 @@ class ExportWizardProbeIn(ExportWizardDescribeIn):
     idempotency_key: str = Field(default="", max_length=128)
     # 强制身份：写入参数名 → 值（如 userId / oa），不写死键名
     identity_args: dict[str, str] = Field(default_factory=dict)
+    # 与运行时 ToolSpec.identity_params 同形；服务端按会话 oa 补齐 identity_args
+    identity_params: dict[str, str] = Field(default_factory=dict)
 
 
 class HttpProbeIn(BaseModel):
@@ -703,22 +705,57 @@ def export_wizard_describe(body: ExportWizardDescribeIn, ctx: AdminCtx = Depends
 
 @tools_router.post("/export-wizard/probe")
 def export_wizard_probe(body: ExportWizardProbeIn, ctx: AdminCtx = Depends(admin_write(TOOL))):
-    """向导：指定测试员工试调。"""
+    """向导：指定测试员工试调（身份注入与运行时 collect_open_oa_identity_args 同源）。"""
+    from oa_agent.executor.executor import Identity, collect_open_oa_identity_args
+    from oa_agent.executor.registry import ToolSpec
+
     client, secret = _open_oa_wizard_client(ctx)
     ctx.db.rollback()
     call = body.call.strip() or "named_args"
+    oa = body.oa.strip()
     # 整包 call 摊平 params|data，避免业务方法多套一层
     args = unwrap_bag_args(call, dict(body.args or {}))
+    # 前端显式 identity_args 优先；缺省时按 identity_params 用测试 OA 注入（与问答执行一致）
     identity_args = {
         str(k).strip(): str(v)
         for k, v in (body.identity_args or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    identity_params = {
+        str(k).strip(): (str(v).strip() or "oa")
+        for k, v in (body.identity_params or {}).items()
         if str(k).strip()
     }
+    if identity_params:
+        probe_spec = ToolSpec(
+            name="export_probe_tmp",
+            method="POST",
+            path="/",
+            version="probe",
+            schema_hash="probe",
+            risk_level="low",
+            requires_confirmation=False,
+            timeout_seconds=10.0,
+            inject_identity_fields=(),
+            top_level_fields=(),
+            query_params_field=None,
+            model_params={},
+            result_kind="object",
+            result_fields=(),
+            identity_params=identity_params,
+        )
+        identity = Identity(oa=oa, authorization="")
+        auto_args = collect_open_oa_identity_args(probe_spec, identity)
+        for key, val in auto_args.items():
+            identity_args.setdefault(key, val)
+    # 业务 args 去掉身份写入键，避免与注入双源
+    for key in list(identity_args):
+        args.pop(key, None)
     try:
         data = client.probe_export(
             service=body.service.strip(),
             method=body.method.strip(),
-            oa=body.oa.strip(),
+            oa=oa,
             args=args,
             call=call,
             op=body.op.strip() or "read",

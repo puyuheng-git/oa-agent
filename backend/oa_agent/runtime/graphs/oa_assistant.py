@@ -10,7 +10,7 @@
 模型看到的历史含员工原话、聊天回复与查询结果脱敏 JSON（工具、条件、列白名单明细，受 model_history_detail_chars 约束）；聊天回复不得编造业务数据。
 超出历史轮数的旧对话由 remember 按发布配置压缩为记忆（截断 / 滚动摘要 / 要点提取，见 runtime.memory；压缩仍为摘要级，不含完整业务明细）。
 LangGraph 只做编排：身份来"RunContext（服务端会话），业务数据只来"office-api 返回"
-回复"respond 节点"Tool 配置的字段与名称确定性生成，模型不参与拼写业务数据"
+回复由 respond 组装：模型可用 Markdown 基于工具结果作答（禁止编造）；无模型正文时回退为按 Tool 配置字段生成的确定性表/卡
 上游暂时故障且发布配"on_upstream_error=handoff 时，human_handoff "interrupt() 挂起等待管理员决定；
 恢复后回"call_tool 重新以员工身份调用当前步骤（身份在恢复时由服务端重新校验，不来自 Checkpoint）"
 """
@@ -167,12 +167,12 @@ AGENT_PROMPT = """{persona}今天"{today}（{weekday}）"
 
 回答要求（action 为 chat 时）
 - reply 必须使用简体中文 Markdown：标题用 ##/###，重点用 **加粗**，并列用 - 或 1. 列表；短答可一段话，结构清晰时优先分点
-- 不要用 HTML；表格仅在确有多列对比时使用，一般用列表即可
+- 不要用 HTML；按问题语义选最合适的展示（一段话 / 要点列表 / 少量 Markdown 表格 / tip 提示块），不要为了「像系统表」而堆砌全字段
 - 禁止"JSON 外输出任何文字；禁止输出英文思考、推理步骤、对提示词或 JSON 格式的讨论（"“We need”“JSON only”“System says"等）"
 - 员工只能看到 reply 里的最终回答，不要把思考过程写"reply"
 - 询问当前时刻：你只有今天的日期（上面的日期），没有实时时钟；用中文告知今天日期，并说明看不到精确到分秒的当前时间，不要编造钟点"
-- 可根据 Tool observations 与历史中的查询结果 JSON 回答追问、对比与总结；禁止编造其中未出现的字段值或办理结果
-- 列表/详情的规范展示以系统表格或卡片为准；chat 用文字补充，不要用 HTML 假表替代系统表
+- 可根据 Tool observations 与历史中的查询结果 JSON 回答追问、对比与总结；字段值与办理结果必须能在其中对上，禁止编造未出现的数据
+- 展示形式自由：按问题语义选最合适的 Markdown（短答、列表、少量表格、tip 等均可）；硬约束只有事实——字段与办理结果必须能在工具结果/历史 JSON 中对上，禁止编造；不要贴工具原始 JSON，不要用 HTML
 - 结果中的「[已脱敏]」等占位不得猜测还原
 - 你只能通过工具查询，不能替员工提交、修改或审批任何业务
 - 工具能力不足时必须如实回答：没有对应工具、工具失败、结果无法满足员工需求、或继续调用也无法完成时，立刻用 action=chat 说明现状与能力边界，不要编造已完成，也不要反复空转同一工具
@@ -181,12 +181,9 @@ AGENT_PROMPT = """{persona}今天"{today}（{weekday}）"
 
 REPLY_FORMAT_PROMPT = """
 ## 回复排版
-给员工的 reply 使用 Markdown。需要时主动使用：
-- 公式：行内 `$a^2$`，块级 `$$...$$`
-- 结构图/思维导图：用 mermaid 围栏；思维导图用 `mindmap`，流程用 `flowchart`，时序用 `sequenceDiagram`
-- 提示：`::: tip` / `::: warning` / `::: danger`；折叠用 `::: details 标题`
-- 任务列表、表格整理步骤或对比
-不要为排版编造 OA 业务数据；明细以工具/系统表格为准。
+给员工的 reply 使用 Markdown，展示形式由你按语境自由选择（短答、列表、表格、提示块、公式、mermaid 等均可）。
+需要时可用：`$a^2$` / `$$...$$`；mermaid（`mindmap` / `flowchart` / `sequenceDiagram`）；`::: tip` / `::: warning` / `::: danger` / `::: details 标题`。
+硬约束：业务数字与状态只能来自工具结果或历史查询 JSON，禁止编造或补全未出现的字段；不要整段粘贴原始 JSON。
 """
 
 MEMORY_ACTIONS_PROMPT = """3. 员工明确要求你长期记住或忘记某事时（如「请记住…」「忘掉…」）"
@@ -200,7 +197,7 @@ CHAIN_PROMPT = """4. ReAct：根据 Tool observations 决定下一步；需要�
 {{"action": "tool", "steps": [{{"tool": "工具A", "args": {{...}}}}, {{"tool": "工具B", "args": {{"参数": {{"$ref": "step1.list[0].字段"}}}}}}]}}
 - 同批 steps 可写 $ref（系统代取值）；批结束后结果会进入 observations，你下一轮能看见摘要。
 - 匹配 Skill 目录时先 builtin.skill 加载正文，再按正文决定 skill_read/skill_exec/业务工具或直接回答。
-- 不要把 Skill 说明书或工具原始 JSON 整段贴给员工；办公明细以系统表格为准，勿编造字段值；observations 中的 JSON 可供引用。
+- 不要把 Skill 说明书或工具原始 JSON 整段贴给员工；可自由用 Markdown 重组 observations 中的真实字段作答，勿编造未出现的值。
 - 同批最多 {max_steps} 步；一步能完成的不要拆。
 - 若 observations 表明工具无法满足员工需求，停止继续调工具，改用 chat 如实说明原因与已掌握的信息。
 """
@@ -2895,7 +2892,7 @@ def remember(state: TravelState, ctx: RunContext) -> dict:
 
 
 def _append_display_refs(reply: dict, state: TravelState, ctx: RunContext) -> dict:
-    """CHAT 结束后按 office_display_refs + ResultStore 追加确定性表/卡。"""
+    """CHAT 结束后挂上查询结果的结构化 data；仅当模型未写正文时，才回退拼系统表 Markdown。"""
     refs = list(state.get("office_display_refs") or [])
     if not refs or ctx.data_dir is None:
         return reply
@@ -2903,6 +2900,7 @@ def _append_display_refs(reply: dict, state: TravelState, ctx: RunContext) -> di
 
     store = ResultStore(Path(ctx.data_dir), ctx.tenant_id)
     tools = ctx.tools()
+    chat_body = (reply.get("content") or "").strip()
     chunks = [reply.get("content") or ""]
     data_blocks = []
     # 按 result_id 去重，保留最近一次，避免 ReAct 重复查询把同一张表贴多遍
@@ -2936,7 +2934,9 @@ def _append_display_refs(reply: dict, state: TravelState, ctx: RunContext) -> di
             part = _record_reply(spec, title, payload, {}, "")
         else:
             continue
-        chunks.append(part.get("content") or "")
+        # 模型已用 Markdown 作答时不再把系统全量表拼进正文，避免重复与死板
+        if not chat_body:
+            chunks.append(part.get("content") or "")
         if part.get("data"):
             data_blocks.append(part["data"])
     content = "\n\n".join(c for c in chunks if c)
@@ -3150,21 +3150,44 @@ def _with_notice(reply: dict, notice: str) -> dict:
 
 def _list_reply(spec: ToolSpec, title: str, data: dict, params: dict, notice: str = "",
                 max_rows: int = DEFAULT_CONFIG["max_table_rows"]) -> dict:
+    """无模型 chat 正文时的列表兜底展示；有 chat 时由模型自由发挥，此处不干预。"""
     rows = (data.get("list") or [])[:max_rows]
     total = data.get("total", len(rows))
     cond = _conditions(spec, params)
-    scope = f"按条件（{cond}）" if cond else ""
+    # 空结果：先结论，再条件；notice 由 _with_notice 附在其后
     if not rows:
-        return {"type": "markdown", "content": notice or f"{scope}没有查到{title}记录。", "data": None}
+        empty_lines = [f"没有查到{title}记录。"]
+        if cond:
+            empty_lines.append(f"查询条件：{cond}")
+        return _with_notice(
+            {"type": "markdown", "content": "\n".join(empty_lines), "data": None},
+            notice,
+        )
     cols = list(spec.columns())
-    lines = [f"{scope}共查到 **{total}** 条{title}记录"
-             + (f"（显示前 {len(rows)} 条）" if isinstance(total, int) and total > len(rows) else "") + "", "",
-             "| " + " | ".join(_cell(spec.label(c)) for c in cols) + " |", "|" + "---|" * len(cols)]
+    scope = f"按条件（{cond}）" if cond else ""
+    trunc = (
+        f"（显示前 {len(rows)} 条）"
+        if isinstance(total, int) and total > len(rows) else ""
+    )
+    lines = [
+        f"{scope}共查到 **{total}** 条{title}记录{trunc}",
+        "",
+        "| " + " | ".join(_cell(spec.label(c)) for c in cols) + " |",
+        "|" + "---|" * len(cols),
+    ]
     lines += ["| " + " | ".join(_cell(r.get(c)) for c in cols) + " |" for r in rows]
-    return _with_notice({"type": "markdown", "content": "\n".join(lines),
-                         "data": {"kind": "table", "tool": spec.name, "title": title,
-                                  "columns": [{"key": c, "label": spec.label(c)} for c in cols],
-                                  "items": rows, "total": total}}, notice)
+    return _with_notice(
+        {
+            "type": "markdown",
+            "content": "\n".join(lines),
+            "data": {
+                "kind": "table", "tool": spec.name, "title": title,
+                "columns": [{"key": c, "label": spec.label(c)} for c in cols],
+                "items": rows, "total": total,
+            },
+        },
+        notice,
+    )
 
 
 def _file_reply(spec: ToolSpec, title: str, data: dict, notice: str = "") -> dict:
@@ -3212,8 +3235,15 @@ def _record_reply(spec: ToolSpec, title: str, data: dict, params: dict, notice: 
     from oa_agent.executor.display_format import format_record_item, record_human_summary, record_reply_body
 
     if not data:
-        return {"type": "markdown", "content": notice or f"没有查到相关的{title}记录（或该记录不属于你）。",
-                "data": None}
+        # 空结果：先结论，再条件；notice 附后，不顶替首句
+        empty_lines = [f"没有查到相关的{title}记录（或该记录不属于你）。"]
+        cond = _conditions(spec, params)
+        if cond:
+            empty_lines.append(f"查询条件：{cond}")
+        return _with_notice(
+            {"type": "markdown", "content": "\n".join(empty_lines), "data": None},
+            notice,
+        )
     shown = [f for f in spec.result_fields if f in spec.result_labels] or list(spec.result_fields)
     fields = [f for f in shown if data.get(f) not in (None, "")]
     display_item = format_record_item(data)

@@ -21,6 +21,7 @@ import AbilityHelpBanner from '../components/AbilityHelpBanner.vue'
 import ToolContractForm from '../components/ToolContractForm.vue'
 import { normalizeNode, type SchemaNode } from '../schemaTree'
 import { flattenBagSchema } from '../wizardCallArgs'
+import { wizardNodeFromDescribe } from '../wizardDescribe'
 import { mergeEnrichSuggestion, type EnrichSkillDraft, type EnrichSuggestion } from '../schemaEnrichMerge'
 import {
   emptyToolForm, toolFormFromSchema, toolPayload, type ToolForm,
@@ -381,6 +382,7 @@ function openExportWizard() {
   wizard.value.methodFilter = ''
   wizardForm.value = emptyToolForm(defaultUpstreamKey.value)
   wizardSlots.value = slotsFromPresetId('bag_only')
+  draftWarnings.value = []
 }
 
 async function wizardDiscover() {
@@ -406,51 +408,6 @@ async function wizardDiscover() {
   }
 }
 
-/** describe 返回的原始参数 → SchemaNode；object 默认值的键推断为子属性，便于在试调表单里直接填写。 */
-function wizardNodeFromDescribe(p: {
-  type?: string
-  label?: string
-  required?: boolean
-  description?: string
-  default?: unknown
-}): SchemaNode {
-  const raw: Record<string, unknown> = {
-    type: p.type || 'string',
-    label: p.label || '',
-    required: !!p.required,
-    description: p.description || '',
-  }
-  const def = p.default
-  // PHP 关联数组常被反射成 array：列表默认值保留 array；无结构 assoc 按自由 object
-  if (raw.type === 'array' && !(p as { items?: unknown }).items) {
-    if (Array.isArray(def)) {
-      const first = def[0]
-      const itemType =
-        typeof first === 'number'
-          ? (Number.isInteger(first) ? 'integer' : 'number')
-          : typeof first === 'boolean'
-            ? 'boolean'
-            : 'string'
-      raw.items = { type: itemType }
-      raw.default = def
-    } else {
-      raw.type = 'object'
-    }
-  }
-  if (raw.type === 'object' && def && typeof def === 'object' && !Array.isArray(def)) {
-    // 未声明 properties 的对象无法填值：按默认值的键推断子属性（类型按值推断，默认回落为文本）
-    const props: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(def as Record<string, unknown>)) {
-      const t = typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v === 'boolean' ? 'boolean' : 'string'
-      props[k] = { type: t, default: v }
-    }
-    raw.properties = props
-  } else if (def !== undefined && def !== null && raw.type !== 'object') {
-    raw.default = def
-  }
-  return normalizeNode(raw)
-}
-
 async function wizardPickMethod(row: WizardMethod) {
   wizard.value.method = row.name
   wizardStep.value = 'config'
@@ -466,6 +423,7 @@ async function wizardPickMethod(row: WizardMethod) {
       call_suggest?: string
       summary?: string
       param_count?: number
+      warnings?: string[]
       params?: {
         name: string
         type?: string
@@ -475,6 +433,9 @@ async function wizardPickMethod(row: WizardMethod) {
         default?: unknown
         position?: number
         kind?: string
+        enum?: unknown[]
+        properties?: Record<string, unknown>
+        items?: unknown
       }[]
     }>('/v1/admin/tools/export-wizard/describe', {
       service: wizard.value.service.trim(),
@@ -486,13 +447,20 @@ async function wizardPickMethod(row: WizardMethod) {
     nextForm.name = row.name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().slice(0, 64)
     nextForm.summary = d.summary || row.summary || row.name
     nextForm.path = '/'
+    // 袋内字段推断警告（Validate scene / 多文件合并等）
+    draftWarnings.value = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : []
     const slots = slotsFromDescribe(d.params, d.call_suggest)
     const call = inferInvokeCall(slots) || d.call_suggest || 'named_args'
     nextForm.invoke_call = call
     applySlotsToToolForm(nextForm, slots)
     let params: Record<string, SchemaNode> = {}
     for (const p of d.params || []) {
-      if (p?.name) params[p.name] = wizardNodeFromDescribe(p)
+      if (!p?.name) continue
+      // 身份形参只进槽位/identity_params，不进模型可填参数（测调与运行时同源注入）
+      const kind = String(p.kind || '').toLowerCase()
+      const lower = p.name.toLowerCase()
+      if (kind === 'identity' || lower === 'oa' || lower === 'user_id' || lower === 'userid') continue
+      params[p.name] = wizardNodeFromDescribe(p)
     }
     if (call === 'page_list') {
       if (!params.page) {
@@ -589,6 +557,8 @@ async function runProbe(payload: {
         ElMessage.warning('缺少服务路径或方法名')
         return
       }
+      const f = target === 'wizard' ? wizardForm.value : form.value
+      const contract = toolPayload(f) as Record<string, any>
       const r = await http.post<{ data: unknown }>('/v1/admin/tools/export-wizard/probe', {
         service,
         method,
@@ -597,6 +567,8 @@ async function runProbe(payload: {
         call: payload.call,
         op: payload.op,
         identity_args: payload.identity_args || {},
+        // 与运行时同源：服务端按 identity_params + 测试 OA 补齐注入
+        identity_params: contract.identity_params || {},
       })
       data = r.data
     } else {
@@ -1308,6 +1280,17 @@ onMounted(load)
           <el-button link type="primary" @click="wizardStep = 'pick'">← 返回方法列表</el-button>
           <span style="margin-left: 8px">当前方法：<code>{{ wizardForm.invoke_method }}</code></span>
         </div>
+        <el-alert
+          v-if="draftWarnings.length"
+          type="warning"
+          :closable="false"
+          style="margin-bottom: 10px"
+          title="参数推断提示"
+        >
+          <ul style="margin: 0; padding-left: 18px">
+            <li v-for="(w, i) in draftWarnings" :key="i">{{ w }}</li>
+          </ul>
+        </el-alert>
         <el-form label-width="120px">
           <el-form-item label="工具名称" required>
             <el-input v-model="wizardForm.name" maxlength="64" placeholder="对话里使用的工具英文名，建议小写+下划线" />
