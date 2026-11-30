@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { emptyToolForm, toolPayload } from './catalogForm'
 import type { SchemaNode } from './schemaTree'
 import {
+  detachIdentityFromModelParams,
   ensureSimpleWireDefaults,
+  formIdentityWriteKeys,
   formatMissingRequiredMessage,
   isLikelyBagParamName,
   missingRequiredParamNames,
+  stripIdentityArgs,
 } from './simpleWire'
 
 describe('simpleWire', () => {
@@ -67,6 +70,24 @@ describe('simpleWire', () => {
     }
     expect(missingRequiredParamNames(params, {})).toEqual(['userId'])
     expect(missingRequiredParamNames(params, { userId: '37047' })).toEqual([])
+    expect(missingRequiredParamNames(params, {}, ['userId'])).toEqual([])
     expect(formatMissingRequiredMessage(['userId', 'field'])).toBe('还缺少必填参数：userId、field')
+  })
+
+  it('skips identity write keys on probe when inject is on', () => {
+    const form = emptyToolForm()
+    form.injectOa = true
+    form.identityParamName = 'userId'
+    form.identityPlacement = 'independent'
+    form.query_params_field = ''
+    form.modelParams = {
+      userId: { type: 'string', required: true },
+      field: { type: 'object', required: false },
+    }
+    expect(formIdentityWriteKeys(form)).toEqual(['userId'])
+    detachIdentityFromModelParams(form)
+    expect(form.modelParams.userId).toBeUndefined()
+    expect(form.modelParams.field).toBeTruthy()
+    expect(stripIdentityArgs({ userId: 'x', field: { a: 1 } }, ['userId'])).toEqual({ field: { a: 1 } })
   })
 })

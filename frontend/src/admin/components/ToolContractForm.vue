@@ -18,9 +18,12 @@ import { buildArgsFromValues, mergeValuesOnSchemaChange } from '../schemaValue'
 import { flattenBagSchema, unwrapBagArgs } from '../wizardCallArgs'
 import { mergeProbeResultFields } from '../probeResultFields'
 import {
+  detachIdentityFromModelParams,
   ensureSimpleWireDefaults,
+  formIdentityWriteKeys,
   formatMissingRequiredMessage,
   missingRequiredParamNames,
+  stripIdentityArgs,
 } from '../simpleWire'
 
 const props = withDefaults(defineProps<{
@@ -188,21 +191,29 @@ function seedProbeDefaults() {
 function buildProbeArgs(): Record<string, unknown> {
   const call = inferInvokeCall(props.slots)
   const raw = buildArgsFromValues(props.form.modelParams, probeValues.value)
-  return unwrapBagArgs(call, raw)
+  const flat = unwrapBagArgs(call, raw)
+  // 与运行时一致：身份键不进业务 args，只走 identity_args
+  return stripIdentityArgs(flat, formIdentityWriteKeys(props.form))
 }
 
 /** 按表单「写入参数名」生成强制身份实参，不写死 oa/userId */
 function buildIdentityArgs(oa: string): Record<string, string> {
   if (!props.form.injectOa) return {}
-  const key = (props.form.identityParamName || 'oa').trim() || 'oa'
-  return { [key]: oa }
+  const out: Record<string, string> = {}
+  for (const key of formIdentityWriteKeys(props.form)) {
+    out[key] = oa
+  }
+  return out
 }
 
 function runProbe() {
   if (!probeOa.value.trim() || !probeMode.value) return
   paramTableRef.value?.flush()
   ensureSimpleWireDefaults(props.form, props.contractMode)
-  const missing = missingRequiredParamNames(props.form.modelParams, probeValues.value)
+  // 注入开启时身份键从模型参数剥离，测调不再要求手填 userId/oa
+  detachIdentityFromModelParams(props.form)
+  const idKeys = formIdentityWriteKeys(props.form)
+  const missing = missingRequiredParamNames(props.form.modelParams, probeValues.value, idKeys)
   if (missing.length) {
     ElMessage.warning(formatMissingRequiredMessage(missing))
     return
@@ -249,6 +260,7 @@ function applyProbeData(data: unknown) {
 function flush() {
   paramTableRef.value?.flush()
   ensureSimpleWireDefaults(props.form, props.contractMode)
+  detachIdentityFromModelParams(props.form)
   const complexOpen = !isSimple.value && complexSigCollapse.value.includes('sig')
   if (complexOpen) {
     if (props.form.injectOa && props.form.identityPlacement === 'bag') {

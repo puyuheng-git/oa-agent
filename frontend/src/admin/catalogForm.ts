@@ -246,6 +246,14 @@ export function toolPayload(form: ToolForm): Record<string, unknown> {
   for (const k of splitNames(form.identityParams)) {
     if (k !== paramName) identity_params[k] = 'oa'
   }
+  // 身份写入键不得再出现在 model_params（与运行时 / 测调一致）
+  if (inject) {
+    delete model_params[paramName]
+    for (const k of Object.keys(identity_params)) delete model_params[k]
+    if (useBag) delete model_params[paramName]
+  }
+  // top_level 同步去掉身份键
+  const topLevelClean = topLevel.filter((n) => n !== paramName && !(n in identity_params))
   const method = (form.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET'
   const payload: Record<string, unknown> = {
     name: form.name.trim(),
@@ -257,7 +265,7 @@ export function toolPayload(form: ToolForm): Record<string, unknown> {
     timeout_seconds: form.timeout_seconds,
     inject_identity_fields: inject && useBag && paramName === 'oa' ? ['oa'] : [],
     identity_bindings,
-    top_level_fields: topLevel,
+    top_level_fields: topLevelClean,
     query_params_field: (useBag || anyBagParam) ? (bagName || 'queryParams') : (bagName || null),
     identity_params,
     model_params,

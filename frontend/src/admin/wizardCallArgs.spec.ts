@@ -78,4 +78,31 @@ describe('flattenBagSchema', () => {
     expect(flat.data?.type).toBe('array')
     expect(flat.data?.items?.properties?.id?.type).toBe('integer')
   })
+
+  it('lifts single bag properties for named_args', () => {
+    const out = flattenBagSchema('named_args', {
+      params: {
+        type: 'object',
+        properties: { event_type: { type: 'string', required: true } },
+      },
+    })
+    expect(out.event_type?.type).toBe('string')
+    expect(out.params).toBeUndefined()
+  })
+
+  it('does not lift named_args when multiple bags have properties', () => {
+    const out = flattenBagSchema('named_args', {
+      params: {
+        type: 'object',
+        properties: { a: { type: 'string' } },
+      },
+      data: {
+        type: 'object',
+        properties: { b: { type: 'string' } },
+      },
+    })
+    expect(out.params?.properties?.a).toBeTruthy()
+    expect(out.data?.properties?.b).toBeTruthy()
+    expect(out.a).toBeUndefined()
+  })
 })
