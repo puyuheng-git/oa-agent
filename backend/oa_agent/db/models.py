@@ -288,6 +288,20 @@ class ChatThread(Base):
     last_message_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
 
 
+class EmployeeProfile(Base):
+    """员工档案：OA 换票 / 启动时落库的姓名与部门（不含 token）。"""
+
+    __tablename__ = "agent_employee_profile"
+    __table_args__ = (sa.UniqueConstraint("tenant_id", "oa", name="uk_employee_profile_oa"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(32), default=DEFAULT_TENANT)
+    oa: Mapped[str] = mapped_column(sa.String(64))
+    display_name: Mapped[str] = mapped_column(sa.String(128), default="")
+    department: Mapped[str] = mapped_column(sa.String(128), default="")
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow, onupdate=utcnow)
+
+
 class EmployeeMemory(Base):
     """员工跨会话长期记忆（preference / constraint / note）。"""
 

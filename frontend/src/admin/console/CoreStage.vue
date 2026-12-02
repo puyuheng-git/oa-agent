@@ -62,12 +62,19 @@ function place(dt: number) {
   const el = root.value
   if (!el) return
   if (props.paused) timeScale = 0
-  // 悬停时尽快刹停轨道，避免与指针视差叠成抖动
-  const target = hovering > 0 || reduced || props.paused ? 0 : 1
-  const brake = hovering > 0 ? 10 : 4
-  timeScale += (target - timeScale) * Math.min(1, dt * brake)
-  if (timeScale < 0.002) timeScale = 0
+  const hoveringNow = hovering > 0
+  // 悬停星球时立刻脱离轨道推进，避免与指针视差叠抖
+  if (hoveringNow || reduced || props.paused) {
+    timeScale = 0
+  } else {
+    timeScale += (1 - timeScale) * Math.min(1, dt * 4)
+    if (timeScale > 0.998) timeScale = 1
+  }
   orbitT += dt * timeScale
+
+  if (hoveringNow && !props.paused) {
+    core?.setPointer(0, 0)
+  }
   const w = el.clientWidth
   const h = el.clientHeight
   for (const n of props.nodes) {

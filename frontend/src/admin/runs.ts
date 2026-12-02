@@ -62,6 +62,29 @@ export interface RunEvent {
   metadata_json: Record<string, unknown> | null
 }
 
+export interface TokenLeader {
+  oa: string
+  display_name: string
+  department: string
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  runs_with_usage: number
+}
+
+/** Token 榜主行：有真实姓名时优先展示，否则退回账号。 */
+export function leaderDisplayName(u: Pick<TokenLeader, 'oa' | 'display_name'>): string {
+  const dn = (u.display_name || '').trim()
+  if (dn && dn !== u.oa) return dn
+  return dn || u.oa
+}
+
+/** 主行已展示姓名时，副行保留账号与部门作对照。 */
+export function leaderShowsAccountMeta(u: Pick<TokenLeader, 'oa' | 'display_name'>): boolean {
+  const dn = (u.display_name || '').trim()
+  return Boolean(dn && dn !== u.oa)
+}
+
 export interface RunStats {
   range: { start: string; end: string }
   total: number
@@ -80,6 +103,14 @@ export interface RunStats {
     completion_tokens: number
     total_tokens: number
   } | null
+  active_users: number
+  threads: number
+  messages: number
+  user_messages: number
+  user_messages_oa_web: number
+  user_messages_wecom: number
+  user_messages_other: number
+  token_leaders: TokenLeader[]
   daily: { date: string; total: number; succeeded: number; failed: number; timed_out: number }[]
   generated_at: string
   observability: Record<string, any>

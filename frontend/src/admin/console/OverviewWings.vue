@@ -6,21 +6,19 @@ import { formatTime } from '@/shared/format'
 import {
   NO_DATA,
   RANGE_PRESETS,
-  formatDuration,
-  formatP95,
   rangeParams,
   type RangePreset,
   type RunStats,
-  type TopError,
+  leaderDisplayName,
+  leaderShowsAccountMeta,
 } from '../runs'
-import { arcPath, gaugeTicks, statusRings, trendOption } from '../charts'
+import { arcPath, statusRings, trendOption } from '../charts'
 import TechChart from '../components/TechChart.vue'
 import CountUp from '../components/CountUp.vue'
 
 const router = useRouter()
 const preset = ref<RangePreset>('24h')
 const stats = ref<RunStats | null>(null)
-const errors = ref<TopError[]>([])
 const failed = ref(false)
 const loading = ref(false)
 let range = rangeParams(preset.value)
@@ -30,12 +28,7 @@ async function load() {
   loading.value = true
   range = rangeParams(preset.value)
   try {
-    const [s, e] = await Promise.all([
-      http.get<RunStats>('/v1/admin/runs/stats', range),
-      http.get<{ items: TopError[] }>('/v1/admin/runs/errors/top', { ...range, limit: 5 }),
-    ])
-    stats.value = s
-    errors.value = e.items
+    stats.value = await http.get<RunStats>('/v1/admin/runs/stats', range)
     failed.value = false
   } catch {
     failed.value = true
@@ -55,12 +48,29 @@ function goList(query: Record<string, string>) {
 
 const trend = computed(() => (stats.value ? trendOption(stats.value) : null))
 const rings = computed(() => (stats.value ? statusRings(stats.value) : []))
-const ticks = computed(() => gaugeTicks(stats.value?.success_rate ?? null, 48))
-const rate = computed(() => {
-  const r = stats.value?.success_rate
-  return r === null || r === undefined ? null : Math.round(r * 1000) / 10
-})
 const obsDegraded = computed(() => stats.value && stats.value.observability?.status !== 'ok')
+
+const livePulse = computed(() => (stats.value?.in_progress ?? 0) > 0)
+
+const channelShare = computed(() => {
+  const s = stats.value
+  const total = s?.user_messages ?? 0
+  const oa = s?.user_messages_oa_web ?? 0
+  const wecom = s?.user_messages_wecom ?? 0
+  if (!total) return { oa: 0, wecom: 0 }
+  return { oa: Math.round((oa / total) * 1000) / 10, wecom: Math.round((wecom / total) * 1000) / 10 }
+})
+
+const crumbs = computed(() => {
+  const s = stats.value
+  if (!s) return []
+  return [
+    { key: 'users', em: 'USERS', label: '活跃员工', value: s.active_users },
+    { key: 'threads', em: 'THREADS', label: '对话会话', value: s.threads },
+    { key: 'model', em: 'MODEL', label: '模型调用', value: s.model_calls },
+    { key: 'tools', em: 'TOOLS', label: 'Tool 调用', value: s.tool_calls },
+  ]
+})
 
 const ENERGY = 32
 const energy = computed(() => {
@@ -73,10 +83,6 @@ const energy = computed(() => {
 const RING_R0 = 70
 const RING_STEP = 11
 const ringR = (i: number) => RING_R0 - i * RING_STEP
-
-const pad2 = (n: number) => String(n + 1).padStart(2, '0')
-/** 刻度由靛蓝渐变到青色 */
-const tickColor = (i: number, n: number) => `hsla(${Math.round(238 - (i / (n - 1)) * 50)}, 90%, 68%, 0.78)`
 
 const root = ref<HTMLDivElement>()
 const leftWing = ref<HTMLElement>()
@@ -116,7 +122,7 @@ const streams = computed(() => {
 let timer = 0
 onMounted(() => {
   load()
-  timer = window.setInterval(load, 30_000)
+  timer = window.setInterval(load, 60_000)
   resizer.observe(root.value!)
   window.addEventListener('resize', measure)
   measure()
@@ -170,97 +176,96 @@ onBeforeUnmount(() => {
       <template v-else-if="stats">
         <div v-if="obsDegraded" class="obs-warn" style="--i: 1">▲ 运行监控写入降级，统计可能暂缺部分记录</div>
 
-        <section class="gauge" style="--i: 1">
-          <svg viewBox="0 0 200 200" class="gauge-svg">
-            <defs>
-              <radialGradient id="g-glass">
-                <stop offset="0" stop-color="#22d3ee" stop-opacity="0.16" />
-                <stop offset="0.75" stop-color="#6366f1" stop-opacity="0.05" />
-                <stop offset="1" stop-color="#6366f1" stop-opacity="0" />
-              </radialGradient>
-            </defs>
-            <circle cx="100" cy="100" r="80" fill="url(#g-glass)" />
-            <circle cx="100" cy="100" r="95" class="g-dash spin" />
-            <path :d="arcPath(100, 100, 87, 20, 70)" class="g-arc spin-rev" />
-            <path :d="arcPath(100, 100, 87, 200, 50)" class="g-arc spin-rev" />
-            <line
-              v-for="(t, i) in ticks"
-              :key="i"
-              x1="100"
-              y1="22"
-              x2="100"
-              y2="34"
-              class="g-tick"
-              :class="{ on: t.on }"
-              :style="{ '--d': `${i * 18}ms`, stroke: t.on ? tickColor(i, ticks.length) : undefined }"
-              :transform="`rotate(${t.angle} 100 100)`"
-            />
-            <circle cx="100" cy="100" r="58" class="g-inner" />
-            <circle cx="100" cy="100" r="50" class="g-inner-dash spin" />
-          </svg>
-          <div class="gauge-center">
-            <template v-if="rate !== null">
-              <div class="gauge-val tech-num">{{ rate }}<small>%</small></div>
-              <div class="gauge-sub">SUCCESS RATE</div>
-            </template>
-            <div v-else class="gauge-none">{{ NO_DATA }}</div>
-          </div>
-          <div class="gauge-note">分母 {{ stats.rate_denominator }} · 成功 + 失败 + 超时</div>
-        </section>
-
-        <div class="readouts">
-          <div class="readout" style="--i: 2">
-            <div class="ro-label"><em>RUNS</em>运行总数</div>
-            <div class="ro-val"><CountUp :value="stats.total" /></div>
-            <div class="ro-sub">进行中 {{ stats.in_progress }}</div>
-          </div>
-          <button
-            type="button"
-            class="readout clickable"
-            :class="{ alert: stats.suspected_stuck > 0 }"
-            style="--i: 3"
-            title="查看疑似卡住的运行"
-            @click="goList({ stuck_only: 'true' })"
-          >
-            <div class="ro-label"><em>STUCK</em>疑似卡住</div>
-            <div class="ro-val">
-              <svg v-if="stats.suspected_stuck > 0" class="warn-tri" viewBox="0 0 24 22" aria-hidden="true">
-                <path d="M12 2 L22.5 20 H1.5 Z" />
-                <path d="M12 8.5 V13.5 M12 16.2 V16.6" />
+        <div class="telemetry-hud">
+          <section class="telemetry-hero" :class="{ live: livePulse }" style="--i: 2">
+            <div class="hero-gauge" aria-hidden="true">
+              <svg viewBox="0 0 116 108" class="hero-gauge-svg">
+                <defs>
+                  <radialGradient id="hero-glow">
+                    <stop offset="0" stop-color="#22d3ee" stop-opacity="0.22" />
+                    <stop offset="1" stop-color="#22d3ee" stop-opacity="0" />
+                  </radialGradient>
+                </defs>
+                <ellipse cx="58" cy="58" rx="52" ry="46" fill="url(#hero-glow)" />
+                <path d="M 15 72 A 43 43 0 0 1 101 72" class="hero-track" />
+                <circle cx="58" cy="54" r="38" class="hero-ring spin-slow" />
+                <circle cx="58" cy="54" r="30" class="hero-ring-inner" />
               </svg>
-              <CountUp :value="stats.suspected_stuck" />
             </div>
-            <div class="ro-sub">点击查看 ›</div>
-          </button>
-          <div class="readout" style="--i: 4">
-            <div class="ro-label"><em>LATENCY</em>耗时 P50</div>
-            <div class="ro-val small">{{ formatDuration(stats.duration_ms.p50) }}</div>
-            <div class="ro-sub">P95 {{ formatP95(stats.duration_ms) }}</div>
-          </div>
-          <div class="readout" style="--i: 5">
-            <div class="ro-label"><em>CALLS</em>Tool / 模型</div>
-            <div class="ro-val small"><CountUp :value="stats.tool_calls" /> / <CountUp :value="stats.model_calls" /></div>
-            <div class="ro-sub">规则解析不产生模型调用</div>
-          </div>
-        </div>
+            <div class="hero-body">
+              <div v-if="livePulse" class="hero-live">● LIVE</div>
+              <div v-else class="hero-live idle">○ STANDBY</div>
+              <div class="ro-label"><em>RUNS</em>服务次数</div>
+              <div class="hero-val"><CountUp :value="stats.total" /></div>
+              <div class="hero-sub">
+                <span class="hs-block">
+                  <em>ACTIVE</em>
+                  <b class="tech-num"><CountUp :value="stats.in_progress" /></b>
+                  <span class="hs-hint">进行中</span>
+                </span>
+              </div>
+            </div>
+          </section>
 
-        <section class="token" style="--i: 6">
-          <div class="hud-label"><i />Token<em>PROVIDER USAGE</em></div>
-          <template v-if="stats.tokens && energy">
-            <div class="token-val"><CountUp :value="stats.tokens.total_tokens" /></div>
-            <div class="energy">
-              <i v-for="(e, i) in energy" :key="i" :class="e" :style="{ '--d': `${i * 25}ms` }" />
+          <section class="msg-board" style="--i: 3">
+            <div class="hud-label"><i />用户发消息<em>USER CHAT</em></div>
+            <div class="msg-total">
+              <div class="msg-total-val"><CountUp :value="stats.user_messages" /></div>
+              <div class="msg-total-cap">仅统计用户发出的消息</div>
             </div>
-            <div class="token-legend tech-num">
-              <span><b class="in" />输入 {{ stats.tokens.prompt_tokens.toLocaleString('en-US') }}</span>
-              <span><b class="out" />输出 {{ stats.tokens.completion_tokens.toLocaleString('en-US') }}</span>
+            <div class="msg-rails">
+              <div class="msg-rail oa">
+                <div class="rail-head">
+                  <span class="rail-tag">OA 端</span>
+                  <span class="rail-val tech-num"><CountUp :value="stats.user_messages_oa_web" /></span>
+                </div>
+                <div class="rail-track">
+                  <i class="rail-fill" :style="{ width: `${channelShare.oa}%` }" />
+                </div>
+                <div class="rail-pct tech-num">{{ channelShare.oa }}%</div>
+              </div>
+              <div class="msg-rail wecom">
+                <div class="rail-head">
+                  <span class="rail-tag">企微端</span>
+                  <span class="rail-val tech-num"><CountUp :value="stats.user_messages_wecom" /></span>
+                </div>
+                <div class="rail-track">
+                  <i class="rail-fill" :style="{ width: `${channelShare.wecom}%` }" />
+                </div>
+                <div class="rail-pct tech-num">{{ channelShare.wecom }}%</div>
+              </div>
             </div>
-          </template>
-          <template v-else>
-            <div class="token-val muted">{{ NO_DATA }}</div>
-            <div class="ro-sub">范围内没有提供方返回的用量记录</div>
-          </template>
-        </section>
+            <p v-if="stats.user_messages_other > 0" class="msg-other tech-num">
+              其他渠道 {{ stats.user_messages_other }}
+            </p>
+          </section>
+
+          <div class="telemetry-crumbs" style="--i: 4">
+            <div v-for="(c, idx) in crumbs" :key="c.key" class="crumb" :style="{ '--k': idx }">
+              <span class="crumb-em">{{ c.em }}</span>
+              <span class="crumb-label">{{ c.label }}</span>
+              <span class="crumb-val tech-num"><CountUp :value="c.value" /></span>
+            </div>
+          </div>
+
+          <section class="token token-compact" style="--i: 5">
+            <div class="hud-label soft"><i />Token<em>PROVIDER USAGE</em></div>
+            <template v-if="stats.tokens && energy">
+              <div class="token-val"><CountUp :value="stats.tokens.total_tokens" /></div>
+              <div class="energy">
+                <i v-for="(e, i) in energy" :key="i" :class="e" :style="{ '--d': `${i * 25}ms` }" />
+              </div>
+              <div class="token-legend tech-num">
+                <span><b class="in" />输入 {{ stats.tokens.prompt_tokens.toLocaleString('en-US') }}</span>
+                <span><b class="out" />输出 {{ stats.tokens.completion_tokens.toLocaleString('en-US') }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <div class="token-val muted">{{ NO_DATA }}</div>
+              <div class="ro-sub">范围内没有提供方返回的用量记录</div>
+            </template>
+          </section>
+        </div>
       </template>
       <div v-else class="hud-empty">{{ loading ? '正在接收遥测…' : NO_DATA }}</div>
     </aside>
@@ -284,6 +289,13 @@ onBeforeUnmount(() => {
           <div v-if="!rings.length" class="hud-empty small">{{ NO_DATA }}</div>
           <div v-else class="rings">
             <svg viewBox="0 0 160 160" class="rings-svg">
+              <defs>
+                <radialGradient id="g-glass">
+                  <stop offset="0" stop-color="#22d3ee" stop-opacity="0.16" />
+                  <stop offset="0.75" stop-color="#6366f1" stop-opacity="0.05" />
+                  <stop offset="1" stop-color="#6366f1" stop-opacity="0" />
+                </radialGradient>
+              </defs>
               <circle cx="80" cy="80" r="74" fill="url(#g-glass)" />
               <circle cx="80" cy="80" r="78" class="g-dash spin" />
               <g v-for="(r, i) in rings" :key="r.id">
@@ -313,26 +325,32 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section class="term" style="--i: 3">
-          <div class="hud-label danger"><i />错误排行<em>ERR.LOG · TOP 5</em></div>
-          <div v-if="!errors.length" class="term-line idle">&gt; {{ NO_DATA }}<span class="caret" /></div>
-          <button
-            v-for="(e, i) in errors"
-            :key="`${e.error_code}-${e.failed_node}`"
-            type="button"
-            class="term-line"
+        <section class="term token-board" style="--i: 3">
+          <div class="hud-label"><i />用户 Token<em>LEADERS · TOP 5</em></div>
+          <div v-if="!stats.token_leaders?.length" class="term-line idle">&gt; {{ NO_DATA }}<span class="caret cyan" /></div>
+          <div
+            v-for="(u, i) in stats.token_leaders"
+            :key="u.oa"
+            class="leader-row"
             :style="{ '--r': i }"
-            :title="`${e.error_code} · ${e.failed_node || '—'}`"
-            @click="goList({ error_code: e.error_code, ...(e.failed_node ? { failed_node: e.failed_node } : {}) })"
           >
-            <span class="t-prompt">&gt;</span>
-            <span class="t-rank" :class="{ top: i < 3 }">[{{ pad2(i) }}]</span>
-            <span class="t-code">{{ e.error_code }}</span>
-            <span class="t-dots" />
-            <span class="t-node">{{ e.failed_node || '—' }}</span>
-            <span class="t-count">×{{ e.count }}</span>
-          </button>
-          <div v-if="errors.length" class="term-line idle caret-line">&gt;<span class="caret" /></div>
+            <div class="leader-main">
+              <span class="t-prompt">&gt;</span>
+              <span class="t-rank" :class="{ top: i < 3 }">[{{ String(i + 1).padStart(2, '0') }}]</span>
+              <span class="t-name">{{ leaderDisplayName(u) }}</span>
+              <span class="t-dots" />
+              <span class="t-count">{{ u.total_tokens.toLocaleString('en-US') }}</span>
+            </div>
+            <span v-if="leaderShowsAccountMeta(u) || u.department" class="t-meta tech-num">
+              <template v-if="leaderShowsAccountMeta(u)">{{ u.oa }}</template>
+              <template v-if="u.department">
+                <template v-if="leaderShowsAccountMeta(u)"> · </template>{{ u.department }}
+              </template>
+            </span>
+            <span class="t-io tech-num">
+              in {{ u.prompt_tokens.toLocaleString('en-US') }} / out {{ u.completion_tokens.toLocaleString('en-US') }}
+            </span>
+          </div>
         </section>
       </template>
       <div v-else class="hud-empty">{{ loading ? '正在接收遥测…' : NO_DATA }}</div>
@@ -360,11 +378,11 @@ onBeforeUnmount(() => {
 }
 .wings::before {
   left: 0;
-  background: linear-gradient(90deg, rgba(3, 7, 15, 0.55), transparent);
+  background: linear-gradient(90deg, rgba(3, 7, 15, 0.28), transparent);
 }
 .wings::after {
   right: 0;
-  background: linear-gradient(270deg, rgba(3, 7, 15, 0.55), transparent);
+  background: linear-gradient(270deg, rgba(3, 7, 15, 0.28), transparent);
 }
 
 .streams {
@@ -407,29 +425,36 @@ onBeforeUnmount(() => {
   width: clamp(280px, 22vw, 370px);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   overflow-y: auto;
   overflow-x: hidden;
   pointer-events: auto;
   scrollbar-width: none;
-  text-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
+  text-shadow: 0 0 10px rgba(0, 0, 0, 0.75);
 }
 .wing::-webkit-scrollbar {
   display: none;
 }
 .wing.left {
   left: 20px;
+  justify-content: flex-start;
 }
 .wing.right {
   right: 20px;
 }
 .wing > *,
-.readout {
+.telemetry-hero,
+.msg-board,
+.telemetry-crumbs,
+.token {
   flex: none;
   opacity: 0;
   animation: holo-in 0.7s cubic-bezier(0.16, 1, 0.3, 1) forwards calc(var(--i, 0) * 100ms + 120ms);
 }
-.readouts {
+.telemetry-hud {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   opacity: 1 !important;
   animation: none !important;
 }
@@ -440,18 +465,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 2px 0 8px;
-}
-.hud-head::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 1px;
-  background: linear-gradient(90deg, var(--hud-cyan), rgba(34, 211, 238, 0.15) 60%, transparent);
-}
-.wing.right .hud-head::after {
-  background: linear-gradient(270deg, var(--hud-cyan), rgba(34, 211, 238, 0.15) 60%, transparent);
 }
 .hud-title {
   font-size: 14px;
@@ -522,21 +535,12 @@ onBeforeUnmount(() => {
 .hud-label em {
   margin-left: 0;
 }
+.hud-label.soft::after,
 .hud-label::after {
   content: '';
   flex: 1;
   height: 1px;
-  background: repeating-linear-gradient(90deg, rgba(34, 211, 238, 0.35) 0 2px, transparent 2px 6px);
-}
-.hud-label.danger i {
-  background: rgba(244, 114, 182, 0.8);
-  box-shadow: 0 0 10px rgba(244, 114, 182, 0.6);
-}
-.hud-label.danger em {
-  color: rgba(244, 114, 182, 0.65);
-}
-.hud-label.danger::after {
-  background: repeating-linear-gradient(90deg, rgba(244, 114, 182, 0.3) 0 2px, transparent 2px 6px);
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.22), transparent 85%);
 }
 .obs-warn {
   font-size: 11px;
@@ -548,139 +552,283 @@ onBeforeUnmount(() => {
     blink 1.6s steps(2) infinite 1s;
 }
 
-/* 仪表 */
-.gauge {
-  position: relative;
-  width: 210px;
-  align-self: center;
-}
-.gauge-svg {
-  display: block;
-  width: 210px;
-  height: 210px;
-  overflow: visible;
-}
 .g-dash {
   fill: none;
   stroke: rgba(34, 211, 238, 0.35);
   stroke-width: 1;
   stroke-dasharray: 1.5 5;
 }
-.g-arc {
-  fill: none;
-  stroke: var(--hud-cyan);
-  stroke-width: 2;
-  opacity: 0.7;
-  filter: drop-shadow(0 0 3px #22d3ee);
-}
 .spin {
   transform-origin: center;
   transform-box: view-box;
   animation: spin 24s linear infinite;
 }
-.spin-rev {
-  transform-origin: center;
-  transform-box: view-box;
-  animation: spin 14s linear infinite reverse;
+
+/* 左翼遥测 HUD */
+.telemetry-hero {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 4px 10px 0;
+  background: radial-gradient(ellipse 90% 80% at 18% 40%, rgba(34, 211, 238, 0.1), transparent 62%);
 }
-.g-tick {
+.telemetry-hero.live {
+  background: radial-gradient(ellipse 95% 85% at 20% 38%, rgba(34, 211, 238, 0.16), transparent 65%);
+}
+.hero-gauge {
+  flex: none;
+  width: 108px;
+  margin-top: -4px;
+}
+.hero-gauge-svg {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.hero-track {
+  fill: none;
   stroke: rgba(34, 211, 238, 0.12);
-  stroke-width: 2.6;
+  stroke-width: 6;
   stroke-linecap: round;
 }
-.g-tick.on {
-  filter: drop-shadow(0 0 3px rgba(34, 211, 238, 0.7));
-  animation: tick-on 0.4s ease-out backwards calc(var(--d) + 500ms);
-}
-.g-inner {
+.hero-ring {
   fill: none;
-  stroke: rgba(34, 211, 238, 0.25);
+  stroke: rgba(34, 211, 238, 0.18);
   stroke-width: 1;
+  stroke-dasharray: 2 6;
+  transform-origin: 58px 54px;
+  transform-box: view-box;
 }
-.g-inner-dash {
+.spin-slow {
+  animation: spin 32s linear infinite;
+}
+.hero-ring-inner {
   fill: none;
-  stroke: rgba(129, 140, 248, 0.5);
-  stroke-width: 3;
-  stroke-dasharray: 1 7;
-  animation-duration: 40s;
-  animation-direction: reverse;
+  stroke: rgba(99, 102, 241, 0.22);
+  stroke-width: 1;
+  stroke-dasharray: 1 5;
+  transform-origin: 58px 54px;
+  transform-box: view-box;
+  animation: spin 48s linear infinite reverse;
 }
-.gauge-center {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 210px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
+.hero-body {
+  flex: 1;
+  min-width: 0;
+  padding-top: 2px;
 }
-.gauge-val {
-  font-size: 34px;
-  font-weight: 700;
-  line-height: 1;
-  color: #ecfeff;
-  text-shadow: 0 0 14px rgba(34, 211, 238, 0.9), 0 0 30px rgba(34, 211, 238, 0.4);
-}
-.gauge-val small {
-  font-size: 15px;
-  margin-left: 2px;
-  color: var(--hud-cyan);
-}
-.gauge-sub {
-  margin-top: 6px;
+.hero-live {
+  margin: 0 0 4px;
   font-family: var(--tech-mono);
   font-size: 9px;
+  font-weight: 600;
   letter-spacing: 3px;
-  color: rgba(34, 211, 238, 0.7);
+  color: #67e8f9;
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.75);
+  animation: live-breathe 2.4s ease-in-out infinite;
 }
-.gauge-none {
-  font-size: 13px;
-  letter-spacing: 2px;
+.hero-live.idle {
   color: var(--tech-text-3);
+  text-shadow: none;
+  animation: none;
 }
-.gauge-note {
-  margin-top: -6px;
-  text-align: center;
+.hero-val {
+  font-family: var(--tech-mono);
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: #ecfeff;
+  text-shadow: 0 0 16px rgba(34, 211, 238, 0.85);
+  transform: skewX(-4deg);
+  transform-origin: left center;
+}
+.hero-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
   font-size: 10px;
   color: var(--tech-text-3);
 }
+.hs-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hs-block em {
+  font-style: normal;
+  font-family: var(--tech-mono);
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  color: rgba(34, 211, 238, 0.55);
+}
+.hs-block b {
+  font-size: 16px;
+  font-weight: 700;
+  color: #cffafe;
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.5);
+}
+.hs-hint {
+  font-size: 9px;
+  color: var(--tech-text-3);
+  letter-spacing: 1px;
+}
 
-/* 读数 */
-.readouts {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px 16px;
-}
-.readout {
+.msg-board {
   position: relative;
-  padding: 0 0 8px 10px;
-  border: none;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
+  padding: 6px 4px 8px 0;
+  background: radial-gradient(ellipse 100% 90% at 0% 20%, rgba(34, 211, 238, 0.08), transparent 55%);
 }
-.readout::before {
+.msg-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 2px 0 12px;
+}
+.msg-total-val {
+  font-family: var(--tech-mono);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1;
+  color: #ecfeff;
+  text-shadow: 0 0 14px rgba(34, 211, 238, 0.8);
+  transform: skewX(-5deg);
+  transform-origin: left center;
+}
+.msg-total-cap {
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--tech-text-3);
+  text-align: right;
+}
+.msg-rails {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.msg-rail {
+  position: relative;
+  padding: 6px 0 4px 10px;
+}
+.msg-rail::before {
   content: '';
   position: absolute;
   left: 0;
   top: 2px;
-  bottom: 8px;
-  width: 1px;
-  background: linear-gradient(180deg, var(--hud-cyan), transparent);
+  bottom: 2px;
+  width: 2px;
 }
-.readout::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 1px;
-  background: linear-gradient(90deg, rgba(34, 211, 238, 0.5), transparent);
-  background-size: 200% 100%;
+.msg-rail.oa::before {
+  background: linear-gradient(180deg, #22d3ee, transparent);
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.5);
+}
+.msg-rail.wecom::before {
+  background: linear-gradient(180deg, #818cf8, transparent);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.5);
+}
+.msg-rail.oa {
+  transform: skewX(-1.5deg);
+}
+.msg-rail.wecom {
+  margin-left: 14px;
+  transform: skewX(1deg);
+}
+.rail-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.rail-tag {
+  font-size: 12px;
+  letter-spacing: 2px;
+  color: #e0f7ff;
+}
+.rail-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: #ecfeff;
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.55);
+}
+.msg-rail.wecom .rail-val {
+  text-shadow: 0 0 10px rgba(129, 140, 248, 0.55);
+}
+.rail-track {
+  position: relative;
+  height: 7px;
+  overflow: hidden;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+  background: rgba(148, 163, 184, 0.12);
+}
+.rail-fill {
+  display: block;
+  height: 100%;
+  max-width: 100%;
+  transform-origin: left center;
+  animation: rail-grow 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.msg-rail.oa .rail-fill {
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.95), rgba(34, 211, 238, 0.35));
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.45);
+}
+.msg-rail.wecom .rail-fill {
+  background: linear-gradient(90deg, rgba(129, 140, 248, 0.95), rgba(129, 140, 248, 0.35));
+  box-shadow: 0 0 10px rgba(129, 140, 248, 0.45);
+}
+.rail-pct {
+  margin-top: 3px;
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--tech-text-3);
+  text-align: right;
+}
+.msg-other {
+  margin: 10px 0 0;
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: rgba(251, 191, 36, 0.85);
+}
+
+.telemetry-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 4px 2px 0;
+}
+.crumb {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 42%;
+  padding: 2px 0 4px;
+  transform: translateY(calc(var(--k, 0) * 2px));
+}
+.crumb:nth-child(even) {
+  margin-left: auto;
+  transform: translateY(calc(var(--k, 0) * -1px)) skewX(-2deg);
+}
+.crumb-em {
+  font-family: var(--tech-mono);
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  color: rgba(34, 211, 238, 0.5);
+}
+.crumb-label {
+  flex: 1;
+  font-size: 11px;
+  color: var(--tech-text-3);
+}
+.crumb-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ecfeff;
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.55);
+}
+
+.token-compact {
+  margin-top: 2px;
+  padding-top: 0;
 }
 .ro-label {
   font-size: 11px;
@@ -709,34 +857,6 @@ onBeforeUnmount(() => {
   font-size: 10px;
   color: var(--tech-text-3);
 }
-.clickable {
-  cursor: pointer;
-}
-.readout.clickable:hover .ro-sub {
-  color: var(--hud-cyan);
-}
-.readout.alert::before {
-  background: linear-gradient(180deg, var(--tech-warning), transparent);
-}
-.readout.alert .ro-val {
-  color: #fef3c7;
-  text-shadow: 0 0 14px rgba(251, 191, 36, 0.9);
-}
-.warn-tri {
-  width: 22px;
-  height: 20px;
-  flex: none;
-  animation: blink 1.2s steps(2) infinite;
-}
-.warn-tri path {
-  fill: none;
-  stroke: var(--tech-warning);
-  stroke-width: 1.8;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  filter: drop-shadow(0 0 4px #fbbf24);
-}
-
 /* Token 能量条 */
 .token-val {
   font-family: var(--tech-mono);
@@ -763,13 +883,13 @@ onBeforeUnmount(() => {
 }
 .energy i.in,
 .token-legend b.in {
-  background: rgba(34, 211, 238, 0.4);
-  box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.85), 0 0 6px rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.45);
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.35);
 }
 .energy i.out,
 .token-legend b.out {
-  background: rgba(129, 140, 248, 0.35);
-  box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.85), 0 0 6px rgba(129, 140, 248, 0.45);
+  background: rgba(129, 140, 248, 0.4);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.35);
 }
 .token-legend {
   display: flex;
@@ -785,21 +905,12 @@ onBeforeUnmount(() => {
   transform: skewX(-20deg);
 }
 
-/* 趋势括号框 */
+/* 趋势区：弱化边框，融入背景 */
 .bracket {
   position: relative;
-  padding: 6px 4px 2px;
+  padding: 4px 0 2px;
   overflow: hidden;
-  background:
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) top left / 12px 1px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) top left / 1px 12px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) top right / 12px 1px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) top right / 1px 12px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) bottom left / 12px 1px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) bottom left / 1px 12px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) bottom right / 12px 1px,
-    linear-gradient(var(--hud-cyan), var(--hud-cyan)) bottom right / 1px 12px;
-  background-repeat: no-repeat;
+  background: radial-gradient(ellipse 80% 70% at 50% 40%, rgba(34, 211, 238, 0.06), transparent 70%);
 }
 .scanline {
   position: absolute;
@@ -905,71 +1016,80 @@ onBeforeUnmount(() => {
   color: var(--tech-text-3);
 }
 
-/* 终端日志 */
+/* Token 排行 */
 .term-line {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
   padding: 3px 0;
-  border: none;
-  background: none;
   font-family: var(--tech-mono);
   font-size: 11px;
-  color: rgba(249, 168, 212, 0.85);
   text-align: left;
-  text-shadow: 0 0 8px rgba(244, 114, 182, 0.45);
-  cursor: pointer;
+}
+.term-line.idle {
+  color: var(--tech-text-3);
+}
+.leader-row {
+  padding: 4px 0 6px;
   clip-path: inset(0 100% 0 0);
   animation: type-in 0.7s steps(28) forwards calc(var(--r, 0) * 260ms + 700ms);
 }
-.term-line:hover {
-  color: #fdf2f8;
-  background: linear-gradient(90deg, rgba(244, 114, 182, 0.12), transparent);
+.leader-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-family: var(--tech-mono);
+  font-size: 11px;
+  color: rgba(34, 211, 238, 0.85);
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.35);
 }
-.term-line.idle {
-  cursor: default;
-  color: var(--tech-text-3);
-  text-shadow: none;
+.token-board .t-prompt {
+  color: rgba(34, 211, 238, 0.75);
 }
-.caret-line {
-  --r: 5;
-}
-.t-prompt {
-  color: rgba(244, 114, 182, 0.8);
-}
-.t-rank {
+.token-board .t-rank {
   color: var(--tech-text-3);
 }
-.t-rank.top {
-  color: rgba(196, 181, 253, 0.9);
+.token-board .t-rank.top {
+  color: rgba(165, 243, 252, 0.95);
 }
-.t-code {
+.token-board .t-name {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 600;
+  color: #ecfeff;
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.45);
 }
-.t-dots {
+.token-board .t-meta {
+  display: block;
+  margin: 1px 0 0 1.6em;
+  font-size: 9px;
+  letter-spacing: 0.4px;
+  color: var(--tech-text-3);
+  text-shadow: none;
+}
+.token-board .t-dots {
   flex: 1;
   min-width: 10px;
   height: 1px;
-  background: repeating-linear-gradient(90deg, rgba(244, 114, 182, 0.35) 0 1px, transparent 1px 4px);
+  background: repeating-linear-gradient(90deg, rgba(34, 211, 238, 0.35) 0 1px, transparent 1px 4px);
 }
-.t-node {
+.token-board .t-count {
   flex: none;
-  max-width: 90px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--tech-text-2);
-  text-shadow: none;
-}
-.t-count {
-  flex: none;
-  color: #f472b6;
+  color: #67e8f9;
   font-weight: 700;
+}
+.token-board .t-io {
+  display: block;
+  margin: 2px 0 0 1.6em;
+  font-size: 9px;
+  letter-spacing: 0.5px;
+  color: var(--tech-text-3);
+  text-shadow: none;
 }
 .caret {
   display: inline-block;
@@ -977,9 +1097,11 @@ onBeforeUnmount(() => {
   height: 12px;
   margin-left: 4px;
   vertical-align: middle;
-  background: rgba(244, 114, 182, 0.6);
-  box-shadow: 0 0 6px rgba(244, 114, 182, 0.6);
   animation: blink 1s steps(2) infinite;
+}
+.caret.cyan {
+  background: rgba(34, 211, 238, 0.55);
+  box-shadow: 0 0 6px rgba(34, 211, 238, 0.5);
 }
 
 .hud-empty {
@@ -1019,12 +1141,6 @@ onBeforeUnmount(() => {
 @keyframes spin {
   to {
     transform: rotate(360deg);
-  }
-}
-@keyframes tick-on {
-  from {
-    stroke: #fff;
-    opacity: 0;
   }
 }
 @keyframes seg-on {
@@ -1067,23 +1183,42 @@ onBeforeUnmount(() => {
     display: none;
   }
 }
+@keyframes rail-grow {
+  from {
+    transform: scaleX(0);
+    opacity: 0.4;
+  }
+}
+@keyframes live-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wing > *,
-  .readout,
-  .term-line,
-  .g-tick.on,
+  .telemetry-hero,
+  .msg-board,
+  .telemetry-crumbs,
+  .token,
+  .leader-row,
   .energy i,
-  .ring-arc {
+  .ring-arc,
+  .rail-fill {
     animation: none;
     opacity: 1;
     clip-path: none;
   }
   .spin,
-  .spin-rev,
+  .spin-slow,
   .scanline,
   .stream-dash,
-  .warn-tri,
-  .caret {
+  .caret,
+  .hero-live {
     animation: none;
   }
   .spark {
