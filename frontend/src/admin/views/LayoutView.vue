@@ -180,7 +180,7 @@ onMounted(() => {
     if (g) onGroupClick(g)
   })
   refresh().finally(playBroadcast)
-  pollTimer = window.setInterval(refresh, 30_000)
+  pollTimer = window.setInterval(refresh, 60_000)
   clockTimer = window.setInterval(() => (now.value = new Date()), 1000)
   window.addEventListener('keydown', onKey)
 })

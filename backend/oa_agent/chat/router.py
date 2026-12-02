@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from oa_agent.auth import chat_launch
 from oa_agent.auth.chat_launch import ChatSession
+from oa_agent.identity.employee_profile import upsert_employee_profile
 from oa_agent.auth.rbac import request_meta
 from oa_agent.chat.service import (
     chat_available, confirm_write, guard_message, handle_message, launch_policy, load_reply, load_settings,
@@ -105,6 +106,16 @@ def chat_auth(request: Request) -> ChatAuth:
     return ChatAuth(ticket, session)
 
 
+def _upsert_employee_profile(rt, oa: str, *, display_name: str | None = None, department: str | None = None) -> None:
+    try:
+        with rt.session() as db, db.begin():
+            upsert_employee_profile(
+                db, rt.tenant_id, oa, display_name=display_name, department=department,
+            )
+    except Exception:  # noqa: BLE001 —— 档案落库失败不阻断换票 / 对话
+        pass
+
+
 @router.post("/launch")
 def launch(body: LaunchIn, request: Request):
     """OA 宿主页服务端调用：assertion → 一次性 launch_code。"""
@@ -115,6 +126,12 @@ def launch(body: LaunchIn, request: Request):
                                             policy=policy)
     code = chat_launch.create_launch(rt.kv.current, identity, office_client(rt), oa_cfg.get("gateway_secret"),
                                      policy)
+    _upsert_employee_profile(
+        rt,
+        identity["oa"],
+        display_name=identity.get("display_name"),
+        department=identity.get("department"),
+    )
     meta = request_meta(request)
     try:
         with rt.session() as db, db.begin():
@@ -227,6 +244,9 @@ def create_dev_session(body: DevSessionIn, request: Request):
         _audit_dev_login(rt, request, oa=oa, result="failure", reason=exc.code)
         raise
     session = _bind_entry_thread(rt, ticket, session, policy)
+    _upsert_employee_profile(
+        rt, session.oa, display_name=session.display_name, department=session.department or None,
+    )
     _audit_dev_login(rt, request, oa=session.oa, result="success")
     return _session_open_body(rt, ticket, session, policy)
 
@@ -237,6 +257,9 @@ def create_session(body: SessionIn, request: Request):
     policy = launch_policy(rt)
     ticket, session = chat_launch.redeem_launch(rt.kv.current, body.launch_code, policy)
     session = _bind_entry_thread(rt, ticket, session, policy, body.thread_id)
+    _upsert_employee_profile(
+        rt, session.oa, display_name=session.display_name, department=session.department or None,
+    )
     return _session_open_body(rt, ticket, session, policy)
 
 
