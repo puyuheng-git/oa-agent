@@ -507,7 +507,7 @@ onMounted(() => {
           type="info"
           :closable="false"
           show-icon
-          title="后台添加的 Skill 包为系统包：默认全员可用并注入系统提示词；不会出现在对话页「我的 Skill」。可从 GitHub 导入。"
+          title="本页仅展示系统包（安装/启动时按清单从 GitHub 拉取）与后台导入包。个人创建的 Skill 不在此列出。服务器需能访问 GitHub；失败时可在此手动导入。"
           style="margin-bottom: 12px"
         />
         <div style="margin-bottom: 12px">

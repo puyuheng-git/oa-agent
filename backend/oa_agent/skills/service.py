@@ -444,9 +444,9 @@ def admin_update_pack(
     skill_md: str,
     operator: str,
 ) -> SkillPack:
-    """管理端更新任意 Skill 包正文。"""
+    """管理端更新系统 Skill 包正文（个人包不在本页管理）。"""
     pack = db.get(SkillPack, pack_id)
-    if pack is None or pack.tenant_id != tenant_id:
+    if pack is None or pack.tenant_id != tenant_id or pack.kind != "system":
         raise AppError(404, "NOT_FOUND", "Skill 包不存在")
     version = _version(db, pack)
     if version is None:
@@ -462,9 +462,9 @@ def admin_update_pack(
 
 
 def admin_delete_pack(db: Session, *, tenant_id: str, pack_id: int, data_dir: Path) -> None:
-    """管理端删除任意 Skill 包。"""
+    """管理端删除系统 Skill 包（个人包不在本页管理）。"""
     pack = db.get(SkillPack, pack_id)
-    if pack is None or pack.tenant_id != tenant_id:
+    if pack is None or pack.tenant_id != tenant_id or pack.kind != "system":
         raise AppError(404, "NOT_FOUND", "Skill 包不存在")
     _purge_pack(db, pack=pack, data_dir=data_dir)
 
@@ -711,46 +711,8 @@ def install_from_market(db: Session, *, tenant_id: str, oa: str, pack_id: int) -
     return row
 
 
-# 薄层 OA 适配：不替代 Anthropic skill-creator；只约定落盘/确认/Memory 分流。
-# 种子包名 oa-skill-persist，避免覆盖管理员从 GitHub 导入的 anthropics/skills/skill-creator。
-OA_SKILL_PERSIST_MD = """---
-name: oa-skill-persist
-description: >-
-  OA 个人 Skill 落盘与修订适配。Use when the employee wants to save, create, update, or solidify a personal
-  Skill after drafting with skill-creator; or when deciding Skill vs Memory.
----
-
-# OA 个人 Skill 落盘适配
-
-本说明是 **Anthropic skill-creator 的运行时桥接**，不替代 skill-creator。
-
-## 与 skill-creator 的分工
-
-1. **怎么写好 / 改好** → 遵循已安装的系统包 **skill-creator**（意图捕获、草稿、迭代 description）。
-2. **写到哪里 / 何时生效** → 本说明 + 工具 `builtin.skill_create` / `builtin.skill_update`。
-3. OA 聊天环境 **没有** Claude Code 式子代理 eval、`eval-viewer` 浏览器、可写技能目录；不要调用不存在的 eval 脚本，也不要往虚构路径写文件。
-
-## Skill vs Memory
-
-- **Memory**（`builtin.memory` / 「请记住」）：身份偏好、长期约束、短事实。
-- **个人 Skill**：有明确触发场景 + 可复用分步指引，要当「能力」反复用。
-- **不要固化**：一次性闲聊、未验证结论、纯叙事「这次怎么做的」。
-
-## 落盘步骤（强制）
-
-1. 用 skill-creator（若已启用）起草完整 `SKILL.md`（含 YAML `name` / `description`）。
-2. 在对话中向员工展示草稿摘要；员工同意后再调工具。
-3. **新建** → `builtin.skill_create`，参数 `skill_md` = 全文。工具会发起确认卡，**未确认不入库**。
-4. **修改已有个人 Skill** → `builtin.skill_update`，参数 `name` + `skill_md`。同样走确认卡。
-5. 工具返回「待确认」后，告知员工在确认卡上点确认；不要谎称已写入。
-
-## 禁止
-
-- 不要用短版自造流程替换 skill-creator 正文。
-- 不要在未获员工确认时声称 Skill 已创建或已更新。
-"""
-
 # DSH 风格运行时口令：目录 → builtin.skill → 按正文；个人落盘另走确认工具
+# 系统包清单见 skills/system_seed.py（本地薄层 + GitHub 路径）
 OA_SKILL_PERSIST_PROMPT = """## Skill 渐进披露（DSH / agentskills）
 - 上方目录只有 name 与 description 摘要，不能当作操作步骤。
 - 任务匹配某 Skill 时，先调用 builtin.skill（参数 name=精确包名）加载完整 SKILL.md，再严格按正文执行。
@@ -896,47 +858,115 @@ def resource_hint_for_pack(pack: SkillPackState) -> str:
     return "\n".join(parts)
 
 
+def _existing_pack_names(db: Session, *, tenant_id: str) -> set[str]:
+    return set(db.scalars(sa.select(SkillPack.name).where(SkillPack.tenant_id == tenant_id)).all())
+
+
+def _insert_system_pack(
+    db: Session,
+    *,
+    tenant_id: str,
+    data_dir: Path,
+    files: dict[str, bytes],
+    source: str,
+    source_url: str = "",
+) -> str | None:
+    """写入一个缺失的系统包；成功返回 name，跳过/失败返回 None。"""
+    from oa_agent.skills.system_seed import display_name_for
+
+    try:
+        skill_md = files["SKILL.md"].decode("utf-8-sig")
+        files = {**files, "SKILL.md": skill_md.encode("utf-8")}
+        parsed = parse_skill_md(skill_md)
+    except (SkillMdError, UnicodeDecodeError, KeyError):
+        log.exception("系统 Skill 包种子解析失败")
+        return None
+    name = parsed["name"]
+    exists = db.scalar(
+        sa.select(SkillPack.id).where(SkillPack.tenant_id == tenant_id, SkillPack.name == name)
+    )
+    if exists is not None:
+        return None
+    pack = SkillPack(
+        tenant_id=tenant_id,
+        name=name,
+        display_name=display_name_for(name, parsed["display_name"]),
+        description=parsed["description"],
+        kind="system",
+        source=source,
+        source_url=source_url or "",
+        enabled_default=True,
+        created_by="system",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    db.add(pack)
+    db.flush()
+    try:
+        save_pack_version(db, pack=pack, files=files, data_dir=data_dir, operator="system")
+    except SkillMdError:
+        log.exception("系统 Skill 包落盘失败 name=%s", name)
+        return None
+    pack.display_name = display_name_for(name, pack.display_name or name)
+    log.info("已写入系统 Skill 包：%s（source=%s）", name, source)
+    return name
+
+
 def ensure_system_skill_packs(db: Session, *, tenant_id: str, data_dir: Path) -> int:
-    """幂等写入内置系统包；已存在则跳过，绝不覆盖 Anthropic skill-creator。"""
-    seeds = {
-        "oa-skill-persist": OA_SKILL_PERSIST_MD,
-    }
+    """幂等写入系统自带 Skill：本地薄层 + 清单中缺包时从 GitHub 拉取。同名不覆盖。"""
+    from oa_agent.skills.system_seed import (
+        GITHUB_SYSTEM_SKILLS,
+        all_system_skill_names,
+        fetch_github_source,
+        local_seed_files,
+    )
+
     created = 0
-    for name, skill_md in seeds.items():
-        exists = db.scalar(
-            sa.select(SkillPack.id).where(SkillPack.tenant_id == tenant_id, SkillPack.name == name)
-        )
-        if exists is not None:
+    for _name, files in local_seed_files():
+        if _insert_system_pack(
+            db, tenant_id=tenant_id, data_dir=data_dir, files=files, source="builtin",
+        ):
+            created += 1
+
+    existing = _existing_pack_names(db, tenant_id=tenant_id)
+    needed = all_system_skill_names() - existing
+    if not needed:
+        return created
+
+    for source in GITHUB_SYSTEM_SKILLS:
+        want = needed.intersection(source.names)
+        if not want:
             continue
         try:
-            parsed = parse_skill_md(skill_md)
-        except SkillMdError:
-            log.exception("系统 Skill 包种子解析失败 name=%s", name)
-            continue
-        pack = SkillPack(
-            tenant_id=tenant_id,
-            name=parsed["name"],
-            display_name="OA Skill 落盘适配" if name == "oa-skill-persist" else parsed["name"],
-            description=parsed["description"],
-            kind="system",
-            source="builtin",
-            enabled_default=True,
-            created_by="system",
-            created_at=utcnow(),
-            updated_at=utcnow(),
-        )
-        db.add(pack)
-        db.flush()
-        try:
-            save_pack_version(
-                db, pack=pack, files={"SKILL.md": skill_md.encode("utf-8")},
-                data_dir=data_dir, operator="system",
+            bundles = fetch_github_source(source)
+        except SkillMdError as exc:
+            log.warning(
+                "系统 Skill 从 GitHub 拉取失败 url=%s missing=%s err=%s",
+                source.url, sorted(want), exc.message,
             )
-        except SkillMdError:
-            log.exception("系统 Skill 包落盘失败 name=%s", name)
             continue
-        created += 1
-        log.info("已写入系统 Skill 包：%s", name)
+        except Exception:  # noqa: BLE001
+            log.exception("系统 Skill 从 GitHub 拉取异常 url=%s missing=%s", source.url, sorted(want))
+            continue
+        for item in bundles:
+            files = item.get("files") or {}
+            if "SKILL.md" not in files:
+                continue
+            inserted = _insert_system_pack(
+                db,
+                tenant_id=tenant_id,
+                data_dir=data_dir,
+                files=files,
+                source="builtin",
+                source_url=source.url,
+            )
+            if inserted:
+                created += 1
+                needed.discard(inserted)
+        if not needed:
+            break
+    if needed:
+        log.warning("系统 Skill 仍有缺包未写入：%s（可稍后重试或管理端从 GitHub 导入）", sorted(needed))
     return created
 
 
@@ -984,8 +1014,11 @@ def apply_skill_pack_payload(
 
 
 def admin_list_packs(db: Session, *, tenant_id: str) -> list[dict[str, Any]]:
+    """管理端「Skill 包」页：仅系统包；个人创建的 kind=user 包不展示。"""
     packs = list(db.scalars(
-        sa.select(SkillPack).where(SkillPack.tenant_id == tenant_id).order_by(SkillPack.kind, SkillPack.name)
+        sa.select(SkillPack)
+        .where(SkillPack.tenant_id == tenant_id, SkillPack.kind == "system")
+        .order_by(SkillPack.name)
     ).all())
     out = []
     for pack in packs:
@@ -996,22 +1029,12 @@ def admin_list_packs(db: Session, *, tenant_id: str) -> list[dict[str, Any]]:
 
 
 def admin_set_system_default(db: Session, *, tenant_id: str, pack_id: int, enabled_default: bool) -> SkillPack:
-    """管理端设置包默认启停（系统包改 enabled_default；用户包同步写 owner 的 UserSkillPack）。"""
+    """管理端设置系统包默认启停。"""
     pack = db.get(SkillPack, pack_id)
-    if pack is None or pack.tenant_id != tenant_id:
+    if pack is None or pack.tenant_id != tenant_id or pack.kind != "system":
         raise AppError(404, "NOT_FOUND", "Skill 包不存在")
     pack.enabled_default = enabled_default
     pack.updated_at = utcnow()
-    if pack.kind != "system" and pack.owner_oa:
-        row = _user_library_row(db, tenant_id=tenant_id, oa=pack.owner_oa, pack_id=pack.id)
-        if row is None:
-            db.add(UserSkillPack(
-                tenant_id=tenant_id, oa=pack.owner_oa, pack_id=pack.id, enabled=enabled_default,
-                origin="created", created_at=utcnow(), updated_at=utcnow(),
-            ))
-        else:
-            row.enabled = enabled_default
-            row.updated_at = utcnow()
     return pack
 
 

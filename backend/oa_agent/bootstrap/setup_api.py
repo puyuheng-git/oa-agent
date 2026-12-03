@@ -98,8 +98,15 @@ def install(body: InstallIn, request: Request):
         if not probe["ok"]:
             raise AppError(400, "DB_CONNECT_FAILED", f"数据库连接失败：{probe['error']}")
         try:
-            installer.install(params, rt.tenant_id, body.admin.username, body.admin.display_name,
-                              body.admin.password, request_meta(request))
+            installer.install(
+                params,
+                rt.tenant_id,
+                body.admin.username,
+                body.admin.display_name,
+                body.admin.password,
+                request_meta(request),
+                data_dir=rt.settings.data_dir,
+            )
         except AppError:
             raise
         except Exception as exc:
