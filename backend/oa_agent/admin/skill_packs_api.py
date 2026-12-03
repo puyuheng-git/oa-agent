@@ -146,7 +146,7 @@ class PackUpdateIn(ReasonIn):
 @router.get("/{pack_id}")
 def pack_detail(pack_id: int, ctx: AdminCtx = Depends(admin_read(SKILL))):
     pack = ctx.db.get(SkillPack, pack_id)
-    if pack is None or pack.tenant_id != ctx.runtime.tenant_id:
+    if pack is None or pack.tenant_id != ctx.runtime.tenant_id or pack.kind != "system":
         raise AppError(404, "NOT_FOUND", "Skill 包不存在")
     body = packs.load_skill_body(ctx.db, ctx.runtime.settings.data_dir, pack_id)
     items = packs.admin_list_packs(ctx.db, tenant_id=ctx.runtime.tenant_id)

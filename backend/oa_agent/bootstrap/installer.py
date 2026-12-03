@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import time
+from pathlib import Path
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -16,6 +18,8 @@ from oa_agent.db.models import AdminRole, AdminUser, AdminUserRole
 from oa_agent.errors import AppError
 from oa_agent.observability.audit import AuditMeta, AuditService
 from oa_agent.observability.redact import redact
+
+log = logging.getLogger(__name__)
 
 
 def validate_params(db: DbParams, allow_sqlite: bool) -> None:
@@ -90,7 +94,16 @@ def create_super_admin(session: Session, tenant_id: str, username: str, display_
     return user.id
 
 
-def install(db: DbParams, tenant_id: str, username: str, display_name: str, password: str, meta: AuditMeta) -> None:
+def install(
+    db: DbParams,
+    tenant_id: str,
+    username: str,
+    display_name: str,
+    password: str,
+    meta: AuditMeta,
+    *,
+    data_dir: Path | None = None,
+) -> None:
     check_strength(password, username)
     ensure_database(db)
     engine = make_engine(db)
@@ -98,5 +111,14 @@ def install(db: DbParams, tenant_id: str, username: str, display_name: str, pass
         upgrade_head(engine)
         with make_sessionmaker(engine)() as session, session.begin():
             create_super_admin(session, tenant_id, username, display_name, password, meta)
+            # 系统自带 Tool / Skill 包：安装时写入；进程启动时仍会幂等补齐
+            from oa_agent.executor.builtin_catalog import ensure_builtin_tools
+            from oa_agent.skills.service import ensure_system_skill_packs
+
+            n_tools = ensure_builtin_tools(session, tenant_id)
+            n_skills = 0
+            if data_dir is not None:
+                n_skills = ensure_system_skill_packs(session, tenant_id=tenant_id, data_dir=data_dir)
+            log.info("安装种子：builtin tools +%s，system skill packs +%s", n_tools, n_skills)
     finally:
         engine.dispose()
