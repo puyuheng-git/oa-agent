@@ -173,9 +173,6 @@ GROUPS: dict[str, GroupDef] = {
             "员工对话",
             "热生效（会话类时长只影响之后新建/续期的会话）",
             (
-                FieldDef("message_max_chars", "单条消息最大长度", "int", 500,
-                         "员工一次能发送的最大字数。超过时提示「消息不能超过 N 字」。"
-                         "调大会让模型输入变长、费用增加；上限 2000 与接口限制一致。", min=20, max=2000, unit="字"),
                 FieldDef("message_dedupe_seconds", "重复消息拦截时长", "int", 300,
                          "同一条消息（相同客户端消息 ID）在这段时间内重复提交会被拒绝，防止网络重试导致重复执行。",
                          min=10, max=3600, unit="秒"),
@@ -203,6 +200,21 @@ GROUPS: dict[str, GroupDef] = {
                 FieldDef("result_poll_seconds", "转人工结果轮询间隔", "int", 5,
                          "员工页面在等待人工处理结果时，多久查询一次结果。越短越及时，但请求更多。",
                          min=2, max=60, unit="秒"),
+                FieldDef(
+                    "dev_login_enabled",
+                    "启用开发登录（危险）",
+                    "bool",
+                    False,
+                    "【危险】开启后，对话页可用 ?dev=1 填 OA 号 + 开发口令，绕过 OA 宿主登录并 mint 员工 token。"
+                    "仅用于开发/测试；生产务必保持关闭。口令泄露等于可冒充任意员工。",
+                ),
+                FieldDef(
+                    "dev_login_passphrase",
+                    "开发登录口令",
+                    "secret",
+                    help="开发登录共享口令。只写不读：保存后只显示末 4 位；留空表示不修改。"
+                    "未设置口令时即使打开开关也无法使用开发登录。",
+                ),
             ),
             description="员工从 OA 打开助手页、发送消息的相关限制与时长。助手的回答方式（角色、多轮对话、压缩、串联、"
                         "流式）在「工作流配置」中按版本发布。",
@@ -218,7 +230,7 @@ GROUPS: dict[str, GroupDef] = {
                 _text("office_api_not_configured", "助手未配置", "助手尚未完成配置，请联系管理员。",
                       "未配置 open-oa 地址时给员工的提示"),
                 _text("upstream_not_configured", "查询地址未配置", "该查询功能尚未完成配置，请联系管理员。",
-                      "Tool 指向的 office-api 地址不存在时给员工的提示"),
+                      "Tool 指向的业务上游地址不存在时给员工的提示"),
                 _text("invalid_argument", "查询条件有误", "查询条件有误：{message}",
                       "Tool 参数校验失败时给员工的提示，{message} 会替换为具体原因"),
                 _text("tool_not_available", "功能未开放（Tool）", "该功能未对你开放。",
@@ -231,7 +243,7 @@ GROUPS: dict[str, GroupDef] = {
                 _text("intervention_expired", "介入过期", "业务系统暂时不可用，请稍后重新提问。",
                       "人工介入任务超时未处理时给员工的提示"),
                 _text("upstream_unavailable", "业务系统不可用", "业务系统暂时不可用，请稍后再试。",
-                      "office-api 超时、5xx 等故障时给员工的提示（不展示接口原文）"),
+                      "业务上游超时、5xx 等故障时给员工的提示（不展示接口原文）"),
                 _text("handoff", "已转人工", "业务系统暂时不可用，已转人工处理。处理完成后结果会显示在这里，你也可以稍后重新提问。",
                       "上游故障且发布配置为「转人工介入」时给员工的提示"),
                 _text("generic_failure", "通用失败", "处理失败，请稍后再试。", "其他未分类错误时给员工的提示"),
@@ -350,7 +362,7 @@ GROUPS: dict[str, GroupDef] = {
                          min=1, max=366, unit="天"),
                 FieldDef("write_workflows_enabled", "启用固定写 Workflow", "bool", False,
                          "开启后允许运行行程报销等固定写闭环（查→草稿→员工确认→提交）。"
-                         "office-api 写接口未就绪或探针失败时应保持关闭；默认关闭。"),
+                         "业务上游写接口未就绪或探针失败时应保持关闭；默认关闭。"),
                 FieldDef("http_allow_hosts", "内置 HTTP 全局白名单", "list", [],
                          "内置工具 sys.http 的默认允许主机（如 api.example.com 或 *.example.com）；"
                          "单个 Tool 的沙箱策略里配置了 http_allow_hosts 时以 Tool 为准。"
@@ -490,44 +502,6 @@ GROUPS: dict[str, GroupDef] = {
                          "如 https://mcp.example.com）。未配置时拒绝所有远程地址，请先在这里配置。"),
             ),
             description="出站 MCP 连接的全局安全边界。MCP 连接本身在「MCP 连接」页配置，密钥只写不读。",
-        ),
-        GroupDef(
-            "idp",
-            "身份提供者",
-            "热生效",
-            (
-                FieldDef(
-                    "demo_idp_enabled",
-                    "启用 Demo IdP",
-                    "bool",
-                    False,
-                    "开启后允许用共享口令建立本地 demo 会话（无 OA/office）。"
-                    "仅供本地开发与自动化测试；生产环境务必保持关闭。",
-                ),
-                FieldDef(
-                    "demo_shared_secret",
-                    "Demo 共享口令",
-                    "str",
-                    "",
-                    "Demo IdP 校验用的本地共享口令（明文存配置，仅限本机）。"
-                    "与入站 payload.secret 一致才签发主体；生产勿开启 Demo。",
-                    max=256,
-                ),
-                FieldDef(
-                    "channel_idp_map_json",
-                    "渠道到 IdP 映射",
-                    "text",
-                    '{"oa_web":"oa_assertion","wecom":"wecom","demo":"demo"}',
-                    "JSON 对象，键为渠道 ID、值为 IdP ID；非法 JSON 或非对象会回落默认映射，"
-                    "缺少的默认渠道也会逐项回落。"
-                    "预留：运行时入口尚未统一走 verify_channel；改映射暂不影响现网 OA/企微 launch。",
-                    max=4000,
-                ),
-            ),
-            description="身份提供者（IdP）与本地 Demo 入口。"
-                        "生产环境通常使用 OA 宿主页 assertion 或企微；本地开发可启用 Demo IdP（无 office 上游）。"
-                        "Demo 默认关闭；开启后仍须正确共享口令才能建会话。"
-                        "channel_idp_map_json 当前为预留配置，待运行时入口统一接入 verify_channel 后生效。",
         ),
     )
 }

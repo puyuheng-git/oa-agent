@@ -46,4 +46,63 @@ describe('flattenBagSchema', () => {
     expect(flat.foo?.type).toBe('string')
     expect(flat.n?.type).toBe('integer')
   })
+
+  it('keeps free object bag when no properties and no values', () => {
+    const flat = flattenBagSchema('one_by_params', {
+      params: { type: 'object', label: '参数' },
+      page: { type: 'integer' },
+    })
+    expect(flat.params?.type).toBe('object')
+    expect(flat.page?.type).toBe('integer')
+  })
+
+  it('converts unstructured array bag to free object instead of deleting', () => {
+    const flat = flattenBagSchema('one_by_params', {
+      params: { type: 'array', label: 'params' },
+      page: { type: 'integer' },
+    })
+    expect(flat.params?.type).toBe('object')
+    expect(flat.page?.type).toBe('integer')
+  })
+
+  it('keeps structured array bag as array', () => {
+    const flat = flattenBagSchema('page_list', {
+      data: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'integer' } },
+        },
+      },
+    })
+    expect(flat.data?.type).toBe('array')
+    expect(flat.data?.items?.properties?.id?.type).toBe('integer')
+  })
+
+  it('lifts single bag properties for named_args', () => {
+    const out = flattenBagSchema('named_args', {
+      params: {
+        type: 'object',
+        properties: { event_type: { type: 'string', required: true } },
+      },
+    })
+    expect(out.event_type?.type).toBe('string')
+    expect(out.params).toBeUndefined()
+  })
+
+  it('does not lift named_args when multiple bags have properties', () => {
+    const out = flattenBagSchema('named_args', {
+      params: {
+        type: 'object',
+        properties: { a: { type: 'string' } },
+      },
+      data: {
+        type: 'object',
+        properties: { b: { type: 'string' } },
+      },
+    })
+    expect(out.params?.properties?.a).toBeTruthy()
+    expect(out.data?.properties?.b).toBeTruthy()
+    expect(out.a).toBeUndefined()
+  })
 })

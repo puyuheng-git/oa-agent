@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { errorMessage, http } from '@/shared/http'
 import { formatTime } from '@/shared/format'
-import { COMPAT_LEVEL, syncTag, type DiffChange, type ToolDetail, type ToolItem, type ToolKind } from '../ops'
+import { syncTag, type DiffChange, type ToolDetail, type ToolItem, type ToolKind } from '../ops'
 import { resolveToolGuide } from '../toolGuides'
 
 function paramEntries(params: Record<string, { type?: string; label?: string; description?: string; required?: boolean; enum?: string[] }> | undefined) {
@@ -18,13 +18,18 @@ function paramEntries(params: Record<string, { type?: string; label?: string; de
   }))
 }
 import AbilityHelpBanner from '../components/AbilityHelpBanner.vue'
-import SchemaTreeEditor from '../components/SchemaTreeEditor.vue'
-import SchemaValueEditor from '../components/SchemaValueEditor.vue'
+import ToolContractForm from '../components/ToolContractForm.vue'
 import { normalizeNode, type SchemaNode } from '../schemaTree'
-import { buildArgsFromValues, mergeValuesOnSchemaChange } from '../schemaValue'
-import { flattenBagSchema, unwrapBagArgs } from '../wizardCallArgs'
-import { mergeProbeResultFields } from '../probeResultFields'
-import { emptyToolForm, toolFormFromSchema, toolPayload, type ToolForm } from '../catalogForm'
+import { flattenBagSchema } from '../wizardCallArgs'
+import { wizardNodeFromDescribe } from '../wizardDescribe'
+import { mergeEnrichSuggestion, type EnrichSkillDraft, type EnrichSuggestion } from '../schemaEnrichMerge'
+import {
+  emptyToolForm, toolFormFromSchema, toolPayload, type ToolForm,
+} from '../catalogForm'
+import {
+  applySlotsToToolForm, inferInvokeCall, slotsFromDescribe, slotsFromPresetId, slotsFromToolForm,
+  type CallSlot,
+} from '../callSignature'
 
 interface Upstream { key: string; label: string; base_url: string | null }
 
@@ -46,7 +51,7 @@ const detail = ref<ToolDetail | null>(null)
 const guide = computed(() => resolveToolGuide(detail.value))
 const guideParams = computed(() => paramEntries(guide.value?.model_params))
 const diffRange = ref<{ from: number | null; to: number | null }>({ from: null, to: null })
-const diff = ref<{ compat_level: string; changes: DiffChange[] } | null>(null)
+const diff = ref<{ result?: string; changes: DiffChange[] } | null>(null)
 
 async function load() {
   loading.value = true
@@ -99,7 +104,7 @@ async function open(name: string) {
     const versions = detail.value.versions
     diffRange.value = {
       from: versions.find((v) => v.is_current)?.version_no ?? null,
-      to: versions.find((v) => v.is_pending)?.version_no ?? versions[0]?.version_no ?? null,
+      to: versions[0]?.version_no ?? null,
     }
   } catch (e) {
     ElMessage.error(errorMessage(e))
@@ -192,16 +197,49 @@ const editing = ref(false)
 const saving = ref(false)
 const form = ref<ToolForm>(emptyToolForm())
 const reason = ref('')
-// 顶层参数中填写了、但参数表里不存在的名称（toolPayload 会静默丢弃，这里提示）
-const unknownTopLevel = computed(() => {
-  const names = form.value.topLevelFields.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
-  const known = new Set(Object.keys(form.value.modelParams).map((k) => k.trim()))
-  return names.filter((n) => !known.has(n))
-})
+/** 调用形参槽位（新建/编辑） */
+const callSlots = ref<CallSlot[]>(slotsFromPresetId('bag_only'))
+const editorContractRef = ref<InstanceType<typeof ToolContractForm> | null>(null)
+/** 新建/编辑默认极简；专家模式可改布线细节 */
+const editorContractMode = ref<'simple' | 'expert'>('simple')
+
+const formPreviewMethod = computed(() =>
+  (form.value.invoke_method || form.value.name || 'method').trim() || 'method',
+)
+/** 新建/编辑始终可测调（Export 或 HTTP） */
+const editorShowProbe = computed(() => true)
+const editorProbeBusy = ref(false)
+const editorProbeOk = ref(false)
+const editorProbeError = ref('')
+const editorProbePreview = ref('')
+const editorProbeArgsPreview = ref('')
+const editorEnrichBusy = ref(false)
+const editorLastProbe = ref<{ args: Record<string, unknown>; data: unknown } | null>(null)
+const wizardEnrichBusy = ref(false)
+const wizardLastProbe = ref<{ args: Record<string, unknown>; data: unknown } | null>(null)
+const wizardProbeArgsPreview = ref('')
+const wizardSkillDraft = ref<EnrichSkillDraft | null>(null)
+const wizardWithSkill = ref(true)
+
+function syncCallSlotsFromForm() {
+  callSlots.value = slotsFromToolForm(form.value)
+}
+
+function onCallSlotsUpdate(slots: CallSlot[]) {
+  // 子组件已按场景写回 form（形参编辑会 apply；身份区同步不会清 inject）
+  callSlots.value = slots
+}
 
 function create() {
   editing.value = false
   form.value = emptyToolForm(defaultUpstreamKey.value)
+  editorContractMode.value = 'simple'
+  syncCallSlotsFromForm()
+  editorProbeOk.value = false
+  editorProbeError.value = ''
+  editorProbePreview.value = ''
+  editorProbeArgsPreview.value = ''
+  editorLastProbe.value = null
   reason.value = ''
   draftWarnings.value = []
   skillDraft.value = null
@@ -263,6 +301,12 @@ async function runImport() {
 function useDraft(d: ApipostDraft) {
   editing.value = false
   form.value = toolFormFromSchema(d.form)
+  syncCallSlotsFromForm()
+  editorProbeOk.value = false
+  editorProbeError.value = ''
+  editorProbePreview.value = ''
+  editorProbeArgsPreview.value = ''
+  editorLastProbe.value = null
   reason.value = `从 Apipost 导入：${d.source?.name || d.form.name}`.slice(0, 200)
   draftWarnings.value = d.warnings
   skillDraft.value = d.skill || null
@@ -280,15 +324,6 @@ interface WizardMethod {
   already_added?: boolean
   tool_name?: string | null
 }
-interface WizardResultRow {
-  field: string
-  label: string
-}
-const CALL_OPTIONS = [
-  { value: 'one_by_params', label: '整包参数（一个数组传入）' },
-  { value: 'page_list', label: '分页列表（参数 + 页码 + 条数）' },
-  { value: 'named_args', label: '按参数名逐个传入' },
-]
 const OP_OPTIONS = [
   { value: 'read', label: '读取' },
   { value: 'write', label: '写入' },
@@ -298,12 +333,8 @@ const RISK_OPTIONS = [
   { value: 'medium', label: '中' },
   { value: 'high', label: '高' },
 ]
-const RESULT_KIND_OPTIONS = [
-  { value: 'list', label: '列表' },
-  { value: 'object', label: '单条对象' },
-]
-// 返回字段名：单段或一层点号（与后端 RESULT_FIELD_RE 对齐），如 id、user.name
-const RESULT_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/
+// 返回字段名：多级点路径（与后端 RESULT_FIELD_RE 对齐），如 id、user.name、get.params1
+const RESULT_FIELD_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}$/
 
 const wizardOpen = ref(false)
 const wizardBusy = ref(false)
@@ -316,26 +347,15 @@ const wizard = ref({
   method: '',
   methods: [] as WizardMethod[],
   methodFilter: '',
-  call: 'one_by_params',
   op: 'read',
   risk: 'low',
-  name: '',
-  summary: '',
-  oa: '',
   reason: '',
-  resultKind: 'list',
-  resultRows: [{ field: 'id', label: '编号' }] as WizardResultRow[],
 })
-// 请求参数 Schema（落库的 model_params）与试调值（仅本页，不落库）
-const wizardParams = ref<Record<string, SchemaNode>>({})
-const wizardValues = ref<Record<string, unknown>>({})
-// 可选：返回结构 Schema（落库为 result.schema）
-const wizardResultSchema = ref<SchemaNode | null>(null)
-
-// Schema 变更后迁移已填试调值（同名同类型保留，新增键补 default）
-watch(wizardParams, (next, prev) => {
-  wizardValues.value = mergeValuesOnSchemaChange(prev ?? {}, next ?? {}, wizardValues.value)
-})
+/** 向导配置步与新建共用 ToolForm / ToolContractForm 模型 */
+const wizardForm = ref<ToolForm>(emptyToolForm())
+const wizardSlots = ref<CallSlot[]>(slotsFromPresetId('bag_only'))
+const wizardContractRef = ref<InstanceType<typeof ToolContractForm> | null>(null)
+const wizardContractMode = ref<'simple' | 'expert'>('simple')
 
 const wizardFilteredMethods = computed(() => {
   const q = wizard.value.methodFilter.trim().toLowerCase()
@@ -351,14 +371,18 @@ function openExportWizard() {
   wizardError.value = ''
   wizardProbeOk.value = false
   wizardProbePreview.value = ''
+  wizardProbeArgsPreview.value = ''
+  wizardLastProbe.value = null
+  wizardSkillDraft.value = null
+  wizardWithSkill.value = true
+  wizardContractMode.value = 'simple'
   wizardStep.value = 'pick'
   wizard.value.methods = []
   wizard.value.method = ''
   wizard.value.methodFilter = ''
-  wizardParams.value = {}
-  wizardValues.value = {}
-  wizardResultSchema.value = null
-  wizard.value.resultRows = [{ field: 'id', label: '编号' }]
+  wizardForm.value = emptyToolForm(defaultUpstreamKey.value)
+  wizardSlots.value = slotsFromPresetId('bag_only')
+  draftWarnings.value = []
 }
 
 async function wizardDiscover() {
@@ -384,35 +408,6 @@ async function wizardDiscover() {
   }
 }
 
-/** describe 返回的原始参数 → SchemaNode；object 默认值的键推断为子属性，便于在试调表单里直接填写。 */
-function wizardNodeFromDescribe(p: {
-  type?: string
-  label?: string
-  required?: boolean
-  description?: string
-  default?: unknown
-}): SchemaNode {
-  const raw: Record<string, unknown> = {
-    type: p.type || 'string',
-    label: p.label || '',
-    required: !!p.required,
-    description: p.description || '',
-  }
-  const def = p.default
-  if (raw.type === 'object' && def && typeof def === 'object' && !Array.isArray(def)) {
-    // 未声明 properties 的对象无法填值：按默认值的键推断子属性（类型按值推断，默认回落为文本）
-    const props: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(def as Record<string, unknown>)) {
-      const t = typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v === 'boolean' ? 'boolean' : 'string'
-      props[k] = { type: t, default: v }
-    }
-    raw.properties = props
-  } else if (def !== undefined && def !== null && raw.type !== 'object') {
-    raw.default = def
-  }
-  return normalizeNode(raw)
-}
-
 async function wizardPickMethod(row: WizardMethod) {
   wizard.value.method = row.name
   wizardStep.value = 'config'
@@ -420,11 +415,15 @@ async function wizardPickMethod(row: WizardMethod) {
   wizardError.value = ''
   wizardProbeOk.value = false
   wizardProbePreview.value = ''
+  wizardProbeArgsPreview.value = ''
+  wizardLastProbe.value = null
+  wizardSkillDraft.value = null
   try {
     const d = await http.post<{
       call_suggest?: string
       summary?: string
       param_count?: number
+      warnings?: string[]
       params?: {
         name: string
         type?: string
@@ -434,33 +433,50 @@ async function wizardPickMethod(row: WizardMethod) {
         default?: unknown
         position?: number
         kind?: string
+        enum?: unknown[]
+        properties?: Record<string, unknown>
+        items?: unknown
       }[]
     }>('/v1/admin/tools/export-wizard/describe', {
       service: wizard.value.service.trim(),
       method: row.name,
     })
-    wizard.value.call = d.call_suggest || 'named_args'
-    wizard.value.summary = d.summary || row.summary || row.name
-    wizard.value.name = row.name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().slice(0, 64)
-    // 每个形参转为 SchemaNode；one_by_params/page_list 再把 params|data 袋摊到顶层
+    const nextForm = emptyToolForm(defaultUpstreamKey.value)
+    nextForm.invoke_service = wizard.value.service.trim()
+    nextForm.invoke_method = row.name
+    nextForm.name = row.name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().slice(0, 64)
+    nextForm.summary = d.summary || row.summary || row.name
+    nextForm.path = '/'
+    // 袋内字段推断警告（Validate scene / 多文件合并等）
+    draftWarnings.value = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : []
+    const slots = slotsFromDescribe(d.params, d.call_suggest)
+    const call = inferInvokeCall(slots) || d.call_suggest || 'named_args'
+    nextForm.invoke_call = call
+    applySlotsToToolForm(nextForm, slots)
     let params: Record<string, SchemaNode> = {}
     for (const p of d.params || []) {
-      if (p?.name) params[p.name] = wizardNodeFromDescribe(p)
+      if (!p?.name) continue
+      // 身份形参只进槽位/identity_params，不进模型可填参数（测调与运行时同源注入）
+      const kind = String(p.kind || '').toLowerCase()
+      const lower = p.name.toLowerCase()
+      if (kind === 'identity' || lower === 'oa' || lower === 'user_id' || lower === 'userid') continue
+      params[p.name] = wizardNodeFromDescribe(p)
     }
-    if (wizard.value.call === 'page_list') {
+    if (call === 'page_list') {
       if (!params.page) {
         params.page = normalizeNode({ type: 'integer', label: '页码', description: '从 1 开始', default: 1 })
       }
       if (!params.limit) {
         params.limit = normalizeNode({ type: 'integer', label: '每页条数', description: '建议不超过 20', default: 5 })
       }
-      wizard.value.resultKind = 'list'
+      nextForm.result_kind = 'list'
     }
-    params = flattenBagSchema(wizard.value.call, params)
-    // 先清空试调值，再换 Schema：watch 会按 default 补齐
-    wizardValues.value = {}
-    wizardParams.value = params
-    wizardResultSchema.value = null
+    nextForm.modelParams = flattenBagSchema(call, params)
+    nextForm.fields = [{ key: 'id', label: '编号', inList: true }]
+    wizardForm.value = nextForm
+    wizardSlots.value = slots
+    await nextTick()
+    wizardContractRef.value?.reloadFromForm()
   } catch (e) {
     wizardError.value = errorMessage(e)
   } finally {
@@ -468,102 +484,189 @@ async function wizardPickMethod(row: WizardMethod) {
   }
 }
 
-function wizardAddResultRow() {
-  wizard.value.resultRows.push({ field: '', label: '' })
+function onWizardSlotsUpdate(slots: CallSlot[]) {
+  wizardSlots.value = slots
 }
 
-function wizardRemoveResultRow(idx: number) {
-  wizard.value.resultRows.splice(idx, 1)
-}
-
-/** 试调值 → 调用 args；整包 call 时摊平 params|data，避免 PHP 多套一层。 */
-function wizardBuildArgs(): Record<string, unknown> {
-  const raw = buildArgsFromValues(wizardParams.value, wizardValues.value)
-  return unwrapBagArgs(wizard.value.call, raw)
-}
-
-/** 落库的 model_params：整包 call 再摊平袋字段，与运行时 args 形态一致。 */
-function wizardBuildModelParams(): Record<string, SchemaNode> {
-  return flattenBagSchema(wizard.value.call, wizardParams.value, wizardValues.value)
-}
-
-/** 递归收集必填但未填的参数路径（对象/对象数组内的必填子项也检查）。 */
-function wizardMissingRequired(schema: Record<string, SchemaNode>, args: Record<string, unknown>, prefix = ''): string[] {
-  const missing: string[] = []
-  for (const [key, node] of Object.entries(schema)) {
-    const path = prefix ? `${prefix}.${key}` : key
-    const v = args?.[key]
-    if (v === undefined) {
-      if (node.required) missing.push(path)
-      continue
-    }
-    if (node.type === 'object' && node.properties && v && typeof v === 'object' && !Array.isArray(v)) {
-      missing.push(...wizardMissingRequired(node.properties, v as Record<string, unknown>, path))
-    } else if (node.type === 'array' && node.items?.type === 'object' && node.items.properties && Array.isArray(v)) {
-      v.forEach((item, i) => {
-        if (item && typeof item === 'object') {
-          missing.push(...wizardMissingRequired(node.items!.properties!, item as Record<string, unknown>, `${path}[${i}]`))
-        }
-      })
-    }
+async function runHttpProbe(payload: {
+  oa: string
+  args: Record<string, unknown>
+}, target: 'wizard' | 'editor') {
+  const cref = target === 'wizard' ? wizardContractRef.value : editorContractRef.value
+  cref?.flush()
+  const f = target === 'wizard' ? wizardForm.value : form.value
+  const upstream = f.upstream.trim()
+  const path = f.path.trim()
+  if (!upstream || !path) {
+    ElMessage.warning('缺少业务上游或接口路径')
+    return
   }
-  return missing
+  const contract = toolPayload(f) as Record<string, any>
+  const r = await http.post<{ data: unknown }>('/v1/admin/tools/http-probe', {
+    oa: payload.oa.trim(),
+    args: payload.args,
+    upstream,
+    path,
+    method: (contract.method as string) || f.method || 'GET',
+    content_type: (contract.content_type as string) || f.content_type || '',
+    request_charset: (contract.request_charset as string) || f.request_charset || 'gbk',
+    timeout_seconds: f.timeout_seconds,
+    inject_identity_fields: contract.inject_identity_fields || [],
+    identity_bindings: contract.identity_bindings || [],
+    top_level_fields: contract.top_level_fields || [],
+    query_params_field: contract.query_params_field ?? null,
+    identity_params: contract.identity_params || {},
+    model_params: contract.model_params || {},
+  })
+  return r.data
 }
 
-/** 试调/入库前校验：必填参数不得为空；返回错误提示或空串。 */
-function wizardCheckRequired(args: Record<string, unknown>): string {
-  const missing = wizardMissingRequired(wizardParams.value, args)
-  return missing.length ? `必填参数未填写：${missing.join('、')}` : ''
-}
-
-async function wizardProbe() {
-  if (!wizard.value.oa.trim()) {
+async function runProbe(payload: {
+  oa: string
+  args: Record<string, unknown>
+  call: string
+  op: string
+  mode: 'export' | 'http'
+  identity_args?: Record<string, string>
+}, target: 'wizard' | 'editor') {
+  if (!payload.oa.trim()) {
     ElMessage.warning('请填写测试员工 OA 账号')
     return
   }
-  if (!wizard.value.method) {
-    ElMessage.warning('请先选择方法')
-    return
-  }
-  const args = wizardBuildArgs()
-  // 必填参数为空时不发起试调
-  const requiredErr = wizardCheckRequired(args)
-  if (requiredErr) {
-    ElMessage.warning(requiredErr)
-    return
-  }
-  wizardBusy.value = true
-  wizardError.value = ''
-  wizardProbeOk.value = false
-  try {
-    const r = await http.post<{ data: unknown }>('/v1/admin/tools/export-wizard/probe', {
-      service: wizard.value.service.trim(),
-      method: wizard.value.method.trim(),
-      oa: wizard.value.oa.trim(),
-      args,
-      call: wizard.value.call,
-      op: wizard.value.op,
-    })
-    wizardProbeOk.value = true
-    wizardProbePreview.value = JSON.stringify(r.data, null, 2).slice(0, 4000)
-    // 用返回样例自动补齐返回字段（保留已有 field 的手改 label）
-    const resultKind = wizard.value.resultKind === 'object' ? 'object' : 'list'
-    const merged = mergeProbeResultFields(r.data, wizard.value.resultRows, resultKind)
-    if (merged.length) {
-      wizard.value.resultRows = merged
-      const payload = r.data
-      if (Array.isArray(payload) || (payload && typeof payload === 'object' && Array.isArray((payload as { list?: unknown }).list))) {
-        wizard.value.resultKind = 'list'
-      }
-      ElMessage.success(`测试成功，已根据返回自动填入 ${merged.length} 个字段，可改后再入库`)
-    } else {
-      ElMessage.success('测试成功，可以入库')
-    }
-  } catch (e) {
+  if (target === 'wizard') {
+    wizardBusy.value = true
+    wizardError.value = ''
     wizardProbeOk.value = false
-    wizardError.value = errorMessage(e)
+    wizardLastProbe.value = null
+  } else {
+    editorProbeBusy.value = true
+    editorProbeError.value = ''
+    editorProbeOk.value = false
+    editorLastProbe.value = null
+  }
+  try {
+    let data: unknown
+    if (payload.mode === 'export') {
+      const service = target === 'wizard'
+        ? wizardForm.value.invoke_service.trim()
+        : form.value.invoke_service.trim()
+      const method = target === 'wizard'
+        ? wizardForm.value.invoke_method.trim()
+        : form.value.invoke_method.trim()
+      if (!service || !method) {
+        ElMessage.warning('缺少服务路径或方法名')
+        return
+      }
+      const f = target === 'wizard' ? wizardForm.value : form.value
+      const contract = toolPayload(f) as Record<string, any>
+      const r = await http.post<{ data: unknown }>('/v1/admin/tools/export-wizard/probe', {
+        service,
+        method,
+        oa: payload.oa.trim(),
+        args: payload.args,
+        call: payload.call,
+        op: payload.op,
+        identity_args: payload.identity_args || {},
+        // 与运行时同源：服务端按 identity_params + 测试 OA 补齐注入
+        identity_params: contract.identity_params || {},
+      })
+      data = r.data
+    } else {
+      data = await runHttpProbe(payload, target)
+    }
+    const argsPreview = JSON.stringify(payload.args ?? {}, null, 2).slice(0, 4000)
+    const preview = JSON.stringify(data, null, 2).slice(0, 4000)
+    const ref = target === 'wizard' ? wizardContractRef.value : editorContractRef.value
+    const filled = ref?.applyProbeData(data) ?? 0
+    const last = { args: payload.args, data }
+    if (target === 'wizard') {
+      wizardProbeOk.value = true
+      wizardProbeArgsPreview.value = argsPreview
+      wizardProbePreview.value = preview
+      wizardLastProbe.value = last
+    } else {
+      editorProbeOk.value = true
+      editorProbeArgsPreview.value = argsPreview
+      editorProbePreview.value = preview
+      editorLastProbe.value = last
+    }
+    if (filled) ElMessage.success(`测试成功，已根据返回自动填入 ${filled} 个字段`)
+    else ElMessage.success('测试成功')
+  } catch (e) {
+    const msg = errorMessage(e)
+    if (target === 'wizard') {
+      wizardProbeOk.value = false
+      wizardError.value = msg
+    } else {
+      editorProbeOk.value = false
+      editorProbeError.value = msg
+    }
   } finally {
-    wizardBusy.value = false
+    if (target === 'wizard') wizardBusy.value = false
+    else editorProbeBusy.value = false
+  }
+}
+
+function draftForEnrich(f: ToolForm) {
+  return {
+    name: f.name,
+    summary: f.summary,
+    description: f.description,
+    path: f.path,
+    invoke_service: f.invoke_service,
+    invoke_method: f.invoke_method,
+    model_params: f.modelParams,
+    result: {
+      kind: f.result_kind,
+      fields: f.fields.map((x) => x.key).filter(Boolean),
+      labels: Object.fromEntries(f.fields.filter((x) => x.key).map((x) => [x.key, x.label || x.key])),
+      list_columns: f.fields.filter((x) => x.inList && x.key).map((x) => x.key),
+    },
+  }
+}
+
+async function runEnrichSchema(target: 'wizard' | 'editor') {
+  const last = target === 'wizard' ? wizardLastProbe.value : editorLastProbe.value
+  if (!last) {
+    ElMessage.warning('请先测调成功')
+    return
+  }
+  const ref = target === 'wizard' ? wizardContractRef.value : editorContractRef.value
+  ref?.flush()
+  const f = target === 'wizard' ? wizardForm.value : form.value
+  if (target === 'wizard') wizardEnrichBusy.value = true
+  else editorEnrichBusy.value = true
+  try {
+    const r = await http.post<{
+      suggestion: EnrichSuggestion
+      skill: EnrichSkillDraft | null
+      warnings: string[]
+    }>('/v1/admin/tools/enrich-schema', {
+      probe_args: last.args,
+      probe_data: last.data,
+      draft: draftForEnrich(f),
+      include_skill: true,
+    })
+    const stats = mergeEnrichSuggestion(f, r.suggestion || {})
+    ref?.reloadFromForm()
+    if (r.skill) {
+      if (target === 'wizard') {
+        wizardSkillDraft.value = r.skill
+        wizardWithSkill.value = true
+      } else if (!editing.value) {
+        skillDraft.value = r.skill
+        withSkill.value = true
+      }
+    }
+    for (const w of r.warnings || []) draftWarnings.value = [...new Set([...draftWarnings.value, w])]
+    ElMessage.success(
+      `已智能合并 Schema（字段 ${stats.fieldCount}，参数说明 ${stats.paramHints}）`,
+    )
+  } catch (e) {
+    ElMessage.error(errorMessage(e))
+  } finally {
+    if (target === 'wizard') wizardEnrichBusy.value = false
+    else editorEnrichBusy.value = false
   }
 }
 
@@ -572,57 +675,65 @@ async function wizardSave() {
     ElMessage.warning('请先测试成功再入库')
     return
   }
-  if (!wizard.value.name.trim()) {
+  wizardContractRef.value?.flush()
+  wizardContractRef.value?.flattenModelParamsForSave()
+  if (!wizardForm.value.name.trim()) {
     ElMessage.warning('请填写工具名称')
     return
   }
-  const resultRows = wizard.value.resultRows
-    .map((r) => ({ field: r.field.trim(), label: r.label.trim() }))
+  const resultRows = wizardForm.value.fields
+    .map((r) => ({ field: r.key.trim(), label: r.label.trim() }))
     .filter((r) => r.field)
   if (!resultRows.length) {
     ElMessage.warning('请至少添加一个返回字段')
     return
   }
-  // 字段名只允许 a 或 a.b（一层点号），与后端一致
   const badField = resultRows.find((r) => !RESULT_FIELD_RE.test(r.field))
   if (badField) {
-    ElMessage.warning(`返回字段名无效（仅支持 a 或 a.b 一层）：${badField.field}`)
+    ElMessage.warning(`返回字段名无效（须为 a 或 a.b.c 点路径）：${badField.field}`)
     return
   }
+  const oa = wizardContractRef.value?.getProbeOa() || ''
+  if (!oa) {
+    ElMessage.warning('请填写测试员工 OA 账号')
+    return
+  }
+  const args = wizardContractRef.value?.buildProbeArgs() || {}
   const fields = resultRows.map((r) => r.field)
   const labels: Record<string, string> = {}
   for (const r of resultRows) labels[r.field] = r.label || r.field
-  const reasonText = wizard.value.reason.trim() || `接入方法 ${wizard.value.method}`
-  // 入库会再试调一次，同样要求必填参数已填
-  const args = wizardBuildArgs()
-  const requiredErr = wizardCheckRequired(args)
-  if (requiredErr) {
-    ElMessage.warning(requiredErr)
-    return
-  }
+  const reasonText = wizard.value.reason.trim() || `接入方法 ${wizardForm.value.invoke_method}`
   wizardBusy.value = true
   wizardError.value = ''
   try {
+    const toolName = wizardForm.value.name.trim()
+    const identityArgs = wizardContractRef.value?.buildIdentityArgs?.(oa) || {}
+    const idKey = (wizardForm.value.identityParamName || 'oa').trim() || 'oa'
+    const identityParams = wizardForm.value.injectOa ? { [idKey]: 'oa' } : {}
     await http.post('/v1/admin/tools/export-wizard/save', {
       reason: reasonText,
-      service: wizard.value.service.trim(),
-      method: wizard.value.method.trim(),
-      oa: wizard.value.oa.trim(),
+      service: wizardForm.value.invoke_service.trim(),
+      method: wizardForm.value.invoke_method.trim(),
+      oa,
       args,
-      call: wizard.value.call,
+      call: wizardForm.value.invoke_call || 'named_args',
       op: wizard.value.op,
       risk: wizard.value.risk,
-      name: wizard.value.name.trim(),
-      summary: wizard.value.summary.trim(),
-      model_params: wizardBuildModelParams(),
+      name: toolName,
+      summary: wizardForm.value.summary.trim(),
+      model_params: wizardForm.value.modelParams,
+      identity_args: identityArgs,
+      identity_params: identityParams,
       result: {
-        kind: wizard.value.resultKind,
+        kind: wizardForm.value.result_kind,
         fields,
         labels,
-        list_columns: wizard.value.resultKind === 'list' ? fields.slice(0, 6) : [],
-        schema: wizardResultSchema.value ? normalizeNode(wizardResultSchema.value) : null,
+        list_columns: wizardForm.value.result_kind === 'list' ? fields.slice(0, 6) : [],
       },
     })
+    if (wizardSkillDraft.value && wizardWithSkill.value) {
+      await createSkill(wizardSkillDraft.value, toolName, reasonText)
+    }
     ElMessage.success('已入库，请到列表中启用')
     wizardOpen.value = false
     kindFilter.value = 'open_oa_invoke'
@@ -634,9 +745,10 @@ async function wizardSave() {
   }
 }
 
-async function createSkill(draft: SkillDraft, toolName: string) {
+async function createSkill(draft: SkillDraft | EnrichSkillDraft, toolName: string, reasonText?: string) {
   try {
-    await http.post('/v1/admin/skills', { ...draft, tools: [toolName], reason: reason.value.trim() })
+    const why = (reasonText || reason.value).trim() || '配套 Skill'
+    await http.post('/v1/admin/skills', { ...draft, tools: [toolName], reason: why })
     ElMessage.success(`已创建配套 Skill：${draft.display_name}`)
   } catch (e) {
     ElMessage.error(`Tool 已保存，但配套 Skill 创建失败：${errorMessage(e)}（可到 Skill 管理手工创建）`)
@@ -673,6 +785,13 @@ async function edit(name: string) {
     }
     editing.value = true
     form.value = toolFormFromSchema(d.current_schema)
+    editorContractMode.value = 'simple'
+    syncCallSlotsFromForm()
+    editorProbeOk.value = false
+    editorProbeError.value = ''
+    editorProbePreview.value = ''
+    editorProbeArgsPreview.value = ''
+    editorLastProbe.value = null
     // 配置里若仍是 office，把展示值对齐到已配置的上游 key，避免「未配置」误导
     if (!upstreams.value.some((u) => u.key === form.value.upstream)) {
       if (form.value.upstream === 'open_oa' && upstreams.value.some((u) => u.key === 'office')) {
@@ -682,6 +801,8 @@ async function edit(name: string) {
       }
     }
     editor.value = true
+    await nextTick()
+    editorContractRef.value?.reloadFromForm()
   } catch (e) {
     ElMessage.error(errorMessage(e))
   }
@@ -726,6 +847,32 @@ async function saveMeta() {
   }
 }
 
+/** 切换 GET/POST：POST 时参数默认进 body（$_POST），避免仍落在 query。 */
+function onMethodChange() {
+  if (form.value.method === 'GET') {
+    form.value.content_type = ''
+    if (!form.value.request_charset) form.value.request_charset = 'gbk'
+    for (const node of Object.values(form.value.modelParams)) {
+      if (node.placement === 'body') node.placement = 'query'
+    }
+    return
+  }
+  if (!form.value.content_type) form.value.content_type = 'application/x-www-form-urlencoded'
+  if (!form.value.request_charset) {
+    form.value.request_charset = form.value.content_type === 'application/json' ? 'utf-8' : 'gbk'
+  }
+  for (const node of Object.values(form.value.modelParams)) {
+    if (!node.placement || node.placement === 'query' || node.placement === 'scalar') {
+      node.placement = 'body'
+    }
+  }
+}
+
+function onContentTypeChange() {
+  if (form.value.content_type === 'application/json') form.value.request_charset = 'utf-8'
+  else if (form.value.content_type === 'application/x-www-form-urlencoded') form.value.request_charset = 'gbk'
+}
+
 async function removeTool(row: ToolItem) {
   const reasonText = await askReason(`删除 Tool：${row.name}`)
   if (!reasonText) return
@@ -751,15 +898,12 @@ async function removeTool(row: ToolItem) {
   }
 }
 
-function addField() {
-  form.value.fields.push({ key: '', label: '', inList: form.value.result_kind === 'list' })
-}
-
 async function save() {
   if (reason.value.trim().length < 2) {
     ElMessage.warning('请填写变更原因（至少 2 个字，写入审计）')
     return
   }
+  editorContractRef.value?.flush()
   saving.value = true
   try {
     const body = { ...toolPayload(form.value), reason: reason.value.trim() }
@@ -767,8 +911,7 @@ async function save() {
       ? await http.put<{ result: string; version_no?: number }>(`/v1/admin/tools/${form.value.name}`, body)
       : await http.post<{ result: string; version_no?: number }>('/v1/admin/tools', body)
     const tag = syncTag(r.result)
-    if (r.result === 'breaking_pending') ElMessage.warning(`已保存为待激活版本 v${r.version_no}（不兼容变更，需在详情中激活）`)
-    else ElMessage.success(`${tag.label}${r.version_no ? ` · v${r.version_no}` : ''}`)
+    ElMessage.success(`${tag.label}${r.version_no ? ` · v${r.version_no}` : ''}`)
     editor.value = false
     if (!editing.value && skillDraft.value && withSkill.value) await createSkill(skillDraft.value, form.value.name.trim())
     skillDraft.value = null
@@ -818,6 +961,7 @@ onMounted(load)
         <template #default="{ row }">
           <el-link type="primary" @click="open(row.name)">{{ row.name }}</el-link>
           <el-tag v-if="row.kind" size="small" effect="plain" style="margin-left: 6px">{{ KIND_LABEL[row.kind as ToolKind] || row.kind }}</el-tag>
+          <el-tag v-if="row.kind !== 'builtin' && row.skill_bound === false" size="small" type="warning" style="margin-left: 6px">未绑定 Skill</el-tag>
           <div class="muted">{{ row.summary }}</div>
           <div v-if="row.path" class="muted">
             <el-tag v-if="upstreamLabel(row.upstream)" size="small" type="info">{{ upstreamLabel(row.upstream) }}</el-tag>
@@ -846,7 +990,6 @@ onMounted(load)
       <el-table-column label="版本" width="160">
         <template #default="{ row }">
           v{{ row.current_version_no ?? '—' }}
-          <el-tag v-if="row.pending_version_no" type="warning" size="small">待激活 v{{ row.pending_version_no }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="最近变更" min-width="200">
@@ -930,68 +1073,69 @@ onMounted(load)
             <el-option v-if="!upstreams.some((u) => u.key === form.upstream)" :value="form.upstream"
               :label="`${form.upstream}（未配置）`" />
           </el-select>
-          <span class="hint">上游在「连接配置 → 业务上游 / 连接器」的「业务上游地址」中维护；改上游属于不兼容变更。</span>
+          <span class="hint">上游在「连接配置 → 业务上游 / 连接器」的「业务上游地址」中维护。</span>
+        </el-form-item>
+        <el-form-item label="HTTP 方法" required>
+          <el-radio-group
+            v-model="form.method"
+            :disabled="!!(form.invoke_service.trim() && form.invoke_method.trim())"
+            @change="onMethodChange"
+          >
+            <el-radio value="GET">GET</el-radio>
+            <el-radio value="POST">POST</el-radio>
+          </el-radio-group>
+          <span v-if="form.invoke_service.trim() && form.invoke_method.trim()" class="hint">Export 固定 POST</span>
+        </el-form-item>
+        <el-form-item
+          v-if="form.method === 'POST' && !(form.invoke_service.trim() && form.invoke_method.trim())"
+          label="Content-Type"
+        >
+          <el-select v-model="form.content_type" style="width: 360px" @change="onContentTypeChange">
+            <el-option label="application/x-www-form-urlencoded（$_POST）" value="application/x-www-form-urlencoded" />
+            <el-option label="application/json" value="application/json" />
+          </el-select>
+        </el-form-item>
+        <el-form-item
+          v-if="!(form.invoke_service.trim() && form.invoke_method.trim())"
+          label="参数字符集"
+        >
+          <el-radio-group v-model="form.request_charset">
+            <el-radio value="gbk">GBK（OA PHP）</el-radio>
+            <el-radio value="utf-8">UTF-8</el-radio>
+          </el-radio-group>
+          <span class="hint">OA 端接口请选 GBK，否则中文会乱码</span>
         </el-form-item>
         <el-form-item label="接口路径" required>
           <el-input v-model="form.path" placeholder="所选地址下的相对路径，如 /hr/leave/index">
-            <template #prepend>GET</template>
+            <template #prepend>{{ (form.invoke_service.trim() && form.invoke_method.trim()) ? 'POST' : (form.method || 'GET') }}</template>
           </el-input>
         </el-form-item>
         <el-form-item label="超时（秒）">
           <el-input-number v-model="form.timeout_seconds" :min="1" :max="60" />
         </el-form-item>
-
-        <h4 class="sec">身份与传参</h4>
-        <el-form-item label="注入员工身份">
-          <el-switch v-model="form.injectOa" />
-          <span class="hint">开启后服务端把当前员工 <code>oa</code> 写入 JSON 参数；模型/客户端给的 oa 一律丢弃。参数表中不能出现 oa。</span>
-        </el-form-item>
-        <el-form-item label="JSON 参数字段">
-          <el-input v-model="form.query_params_field" style="width: 240px" placeholder="如 queryParams" />
-          <span class="hint">非「顶层」的参数打包成 JSON 放进这个查询参数；留空则所有参数直接作为查询参数（此时不能注入身份）。</span>
-        </el-form-item>
-        <el-form-item label="身份查询参数">
-          <el-input v-model="form.identityParams" style="width: 240px" placeholder="如 user_id，多个用逗号分隔" />
-          <span class="hint">这些查询参数由服务端填入当前员工 oa，模型无法指定、也不能出现在参数表中。须由业务上游按 token 校验该值，否则不安全。</span>
+        <el-form-item label="Export 服务">
+          <el-input v-model="form.invoke_service" style="width: 280px" placeholder="可选：如 out_attendance/go_out_application" />
+          <el-input v-model="form.invoke_method" style="width: 240px; margin-left: 8px" placeholder="方法名（有服务+方法走 Export）" />
+          <span class="hint">留空则按业务上游 + 接口路径做 HTTP 测调。</span>
         </el-form-item>
 
-        <h4 class="sec">模型可填的参数</h4>
-        <SchemaTreeEditor v-model="form.modelParams" mode="params" />
-        <el-form-item label="顶层参数" style="margin-top: 8px">
-          <el-input v-model="form.topLevelFields" style="width: 320px" placeholder="如 limit, page，多个用逗号分隔" />
-          <span class="hint">这些参数直接作为查询参数传递；其余参数打包进「JSON 参数字段」。</span>
-          <div v-if="unknownTopLevel.length" class="hint" style="color: var(--el-color-warning)">
-            以下名称不在上方参数表中，保存时会被忽略：{{ unknownTopLevel.join(', ') }}
-          </div>
-        </el-form-item>
-        <div class="hint">删除参数、新增必填参数、收紧可选值等属于不兼容变更，保存后需在详情中激活。</div>
-
-        <h4 class="sec">返回结果</h4>
-        <el-form-item label="结果类型">
-          <el-radio-group v-model="form.result_kind">
-            <el-radio value="list">列表（表格展示）</el-radio>
-            <el-radio value="object">单条记录（详情展示）</el-radio>
-          </el-radio-group>
-        </el-form-item>
-        <SchemaTreeEditor v-model="form.resultSchema" mode="result-root" />
-        <el-table :data="form.fields" size="small" border style="margin-top: 8px">
-          <el-table-column label="字段（office-api 返回的键）" min-width="200">
-            <template #default="{ row }"><el-input v-model="row.key" size="small" placeholder="如 id、user.name（支持一层点路径）" /></template>
-          </el-table-column>
-          <el-table-column label="显示名称" min-width="160">
-            <template #default="{ row }"><el-input v-model="row.label" size="small" placeholder="留空：详情中不显示" /></template>
-          </el-table-column>
-          <el-table-column v-if="form.result_kind === 'list'" label="列表中显示" width="100">
-            <template #default="{ row }"><el-checkbox v-model="row.inList" /></template>
-          </el-table-column>
-          <el-table-column label="" width="70">
-            <template #default="{ $index }">
-              <el-button link type="danger" size="small" @click="form.fields.splice($index, 1)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <el-button size="small" style="margin: 6px 0 4px" @click="addField">添加字段</el-button>
-        <div class="hint">只有列在这里的字段会返回给员工（白名单），其余字段丢弃。未勾选「列表中显示」时默认显示前 6 个字段。</div>
+        <ToolContractForm
+          ref="editorContractRef"
+          :form="form"
+          :slots="callSlots"
+          v-model:contract-mode="editorContractMode"
+          :method-name="formPreviewMethod"
+          :show-probe="editorShowProbe"
+          :probe-busy="editorProbeBusy"
+          :probe-ok="editorProbeOk"
+          :probe-error="editorProbeError"
+          :probe-args-preview="editorProbeArgsPreview"
+          :probe-preview="editorProbePreview"
+          :enrich-busy="editorEnrichBusy"
+          @update:slots="onCallSlotsUpdate"
+          @probe="(p) => runProbe(p, 'editor')"
+          @enrich="() => runEnrichSchema('editor')"
+        />
 
         <h4 class="sec">变更原因</h4>
         <el-form-item label="原因" required>
@@ -1134,21 +1278,26 @@ onMounted(load)
       <template v-else>
         <div style="margin-bottom: 10px">
           <el-button link type="primary" @click="wizardStep = 'pick'">← 返回方法列表</el-button>
-          <span style="margin-left: 8px">当前方法：<code>{{ wizard.method }}</code></span>
+          <span style="margin-left: 8px">当前方法：<code>{{ wizardForm.invoke_method }}</code></span>
         </div>
+        <el-alert
+          v-if="draftWarnings.length"
+          type="warning"
+          :closable="false"
+          style="margin-bottom: 10px"
+          title="参数推断提示"
+        >
+          <ul style="margin: 0; padding-left: 18px">
+            <li v-for="(w, i) in draftWarnings" :key="i">{{ w }}</li>
+          </ul>
+        </el-alert>
         <el-form label-width="120px">
           <el-form-item label="工具名称" required>
-            <el-input v-model="wizard.name" maxlength="64" placeholder="对话里使用的工具英文名，建议小写+下划线" />
+            <el-input v-model="wizardForm.name" maxlength="64" placeholder="对话里使用的工具英文名，建议小写+下划线" />
             <div class="hint">入库后的 Tool 唯一名，例如 query_my_travel_expense_list</div>
           </el-form-item>
           <el-form-item label="用途说明">
-            <el-input v-model="wizard.summary" maxlength="255" placeholder="给管理员和模型看的中文说明" />
-          </el-form-item>
-          <el-form-item label="调用方式">
-            <el-select v-model="wizard.call" style="width: 100%">
-              <el-option v-for="o in CALL_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-            </el-select>
-            <div class="hint">决定参数如何传给 PHP 方法；分页接口一般选「分页列表」</div>
+            <el-input v-model="wizardForm.summary" maxlength="255" placeholder="给管理员和模型看的中文说明" />
           </el-form-item>
           <el-form-item label="操作类型">
             <el-radio-group v-model="wizard.op">
@@ -1162,78 +1311,57 @@ onMounted(load)
             </el-radio-group>
           </el-form-item>
 
-          <el-form-item label="请求参数">
-            <div style="width: 100%">
-              <div class="hint" style="margin-bottom: 6px">
-                左侧树配置参数结构（支持嵌套对象/数组/文件），将完整落库为 model_params；下方「测试值」仅本页试调，不落库。
-              </div>
-              <SchemaTreeEditor v-model="wizardParams" mode="params" />
-            </div>
-          </el-form-item>
+          <ToolContractForm
+            ref="wizardContractRef"
+            :form="wizardForm"
+            :slots="wizardSlots"
+            v-model:contract-mode="wizardContractMode"
+            :method-name="wizardForm.invoke_method || wizard.method"
+            :show-probe="true"
+            :probe-busy="wizardBusy"
+            :probe-ok="wizardProbeOk"
+            :probe-error="wizardError"
+            :probe-args-preview="wizardProbeArgsPreview"
+            :probe-preview="wizardProbePreview"
+            :enrich-busy="wizardEnrichBusy"
+            :op="wizard.op"
+            @update:slots="onWizardSlotsUpdate"
+            @probe="(p) => runProbe(p, 'wizard')"
+            @enrich="() => runEnrichSchema('wizard')"
+          />
 
-          <el-form-item label="测试值">
-            <div style="width: 100%">
-              <div class="hint" style="margin-bottom: 6px">按上面的参数结构填写试调值；标记必填的参数为空时无法试调。</div>
-              <SchemaValueEditor v-model="wizardValues" :schema="wizardParams" />
-            </div>
-          </el-form-item>
+          <template v-if="wizardSkillDraft">
+            <h4 class="sec">配套 Skill（模型生成）</h4>
+            <el-form-item label="同时创建">
+              <el-checkbox v-model="wizardWithSkill">
+                入库后创建 Skill「{{ wizardSkillDraft.display_name }}」（{{ wizardSkillDraft.name }}）
+              </el-checkbox>
+            </el-form-item>
+            <template v-if="wizardWithSkill">
+              <el-form-item label="Skill 名">
+                <el-input v-model="wizardSkillDraft.name" />
+              </el-form-item>
+              <el-form-item label="显示名称">
+                <el-input v-model="wizardSkillDraft.display_name" />
+              </el-form-item>
+              <el-form-item label="用途说明">
+                <el-input v-model="wizardSkillDraft.description" type="textarea" :rows="2" />
+              </el-form-item>
+              <el-form-item label="使用说明">
+                <el-input v-model="wizardSkillDraft.instructions" type="textarea" :rows="2" />
+              </el-form-item>
+            </template>
+          </template>
 
-          <el-form-item label="返回形态">
-            <el-radio-group v-model="wizard.resultKind">
-              <el-radio-button v-for="o in RESULT_KIND_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</el-radio-button>
-            </el-radio-group>
-          </el-form-item>
-          <el-form-item label="返回字段" required>
-            <div style="width: 100%">
-              <div class="hint" style="margin-bottom: 6px">白名单字段：只有这里列出的字段会回给模型。「字段名」为接口里的英文键，支持一层点路径（如 user.name，不支持 a.b.c）；「中文名」用于展示。</div>
-              <el-table :data="wizard.resultRows" size="small" border>
-                <el-table-column label="字段名" min-width="140">
-                  <template #default="{ row }"><el-input v-model="row.field" placeholder="如 id、date" /></template>
-                </el-table-column>
-                <el-table-column label="中文名" min-width="140">
-                  <template #default="{ row }"><el-input v-model="row.label" placeholder="如 单号、日期" /></template>
-                </el-table-column>
-                <el-table-column label="" width="64">
-                  <template #default="{ $index }">
-                    <el-button link type="danger" @click="wizardRemoveResultRow($index)">删除</el-button>
-                  </template>
-                </el-table-column>
-              </el-table>
-              <el-button style="margin-top: 6px" @click="wizardAddResultRow">添加返回字段</el-button>
-            </div>
-          </el-form-item>
-
-          <el-form-item label="返回结构">
-            <div style="width: 100%">
-              <div class="hint" style="margin-bottom: 6px">可选：描述接口返回的数据结构，落库为 result.schema，供模型理解返回内容。</div>
-              <SchemaTreeEditor v-model="wizardResultSchema" mode="result-root" />
-            </div>
-          </el-form-item>
-
-          <el-form-item label="测试员工" required>
-            <el-input v-model="wizard.oa" placeholder="员工 OA 账号（USER_ID）" style="max-width: 280px" />
-            <div class="hint">用该员工身份真实调用接口，请使用你有权限的测试账号</div>
-          </el-form-item>
           <el-form-item label="审计原因">
             <el-input v-model="wizard.reason" maxlength="200" placeholder="写入操作审计，可留空自动生成" />
           </el-form-item>
         </el-form>
-
-        <el-alert
-          v-if="wizardProbeOk"
-          type="success"
-          :closable="false"
-          title="测试成功，可以入库"
-          style="margin-bottom: 8px"
-        />
-        <div v-if="wizardProbePreview" class="hint" style="margin-bottom: 4px">测试返回预览（仅供核对）：</div>
-        <pre v-if="wizardProbePreview" class="hint" style="max-height: 180px; overflow: auto; white-space: pre-wrap">{{ wizardProbePreview }}</pre>
       </template>
 
       <template #footer>
         <el-button @click="wizardOpen = false">关闭</el-button>
         <template v-if="wizardStep === 'config'">
-          <el-button :loading="wizardBusy" @click="wizardProbe">测试接口</el-button>
           <el-button type="primary" :loading="wizardBusy" :disabled="!wizardProbeOk" @click="wizardSave">测试成功后入库</el-button>
         </template>
       </template>
@@ -1349,11 +1477,6 @@ onMounted(load)
               <template #default="{ row }">v{{ row.version_no }}</template>
             </el-table-column>
             <el-table-column label="规范版本" prop="spec_version" width="90" />
-            <el-table-column label="兼容性" width="90">
-              <template #default="{ row }">
-                <el-tag size="small" :type="COMPAT_LEVEL[row.compat_level]?.type">{{ COMPAT_LEVEL[row.compat_level]?.label || row.compat_level }}</el-tag>
-              </template>
-            </el-table-column>
             <el-table-column label="哈希" prop="schema_hash" width="150" />
             <el-table-column label="同步时间" width="160">
               <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
@@ -1361,8 +1484,7 @@ onMounted(load)
             <el-table-column label="" min-width="120">
               <template #default="{ row }">
                 <el-tag v-if="row.is_current" type="success" size="small">当前</el-tag>
-                <el-tag v-if="row.is_pending" type="warning" size="small">待激活</el-tag>
-                <el-button v-if="!row.is_current" link type="primary" size="small" @click="activate(row.version_no)">激活</el-button>
+                <el-button v-if="!row.is_current" link type="primary" size="small" @click="activate(row.version_no)">回退到此版本</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -1380,7 +1502,7 @@ onMounted(load)
           </div>
           <template v-if="diff">
             <p>
-              结论：<el-tag :type="COMPAT_LEVEL[diff.compat_level]?.type || 'info'">{{ COMPAT_LEVEL[diff.compat_level]?.label || '无变化' }}</el-tag>
+              结论：<el-tag :type="diff.changes?.length ? 'warning' : 'info'">{{ diff.changes?.length ? '有差异' : '无变化' }}</el-tag>
             </p>
             <el-table :data="diff.changes" size="small" empty-text="无差异">
               <el-table-column label="字段" prop="field" width="200" />
@@ -1390,9 +1512,6 @@ onMounted(load)
               </el-table-column>
               <el-table-column label="新" min-width="140">
                 <template #default="{ row }"><code>{{ fmt(row.new) }}</code></template>
-              </el-table-column>
-              <el-table-column label="" width="80">
-                <template #default="{ row }"><el-tag v-if="row.breaking" type="danger" size="small">不兼容</el-tag></template>
               </el-table-column>
             </el-table>
           </template>

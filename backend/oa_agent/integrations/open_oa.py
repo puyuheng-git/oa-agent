@@ -16,11 +16,20 @@ from oa_agent.observability.redact import redact, redact_secrets
 
 MINT_PATH = "/agent/token/mint"
 INVOKE_PATH = "/agent/invoke"
+# OA Webroot 统一反代（general/ds/agent/invoke.php）
+OA_WEB_INVOKE_PATH = "/general/ds/agent/invoke.php"
+# 业务上游标识为此值时，一律经 invoke.php 鉴权再 include Tool.path / invoke_target
+OA_WEB_UPSTREAM_KEY = "oa"
 EXPORT_DISCOVER_PATH = "/agent/export/discover"
 EXPORT_DESCRIBE_PATH = "/agent/export/describe"
 EXPORT_PROBE_PATH = "/agent/export/probe"
 DEFAULT_SUCCESS_CODES = ("0", "200")
 GATEWAY_SECRET_HEADER = "X-Agent-Gateway-Secret"
+OA_WEB_TARGET_HEADER = "X-Agent-Target"
+OA_WEB_CONFIRM_HEADER = "X-Agent-Confirm-Assertion"
+# 写确认断言 iss/aud（与登录 oa-host/oa-langgraph 区分；复用 assertion_hmac_secret）
+CONFIRM_ISS = "oa-langgraph"
+CONFIRM_AUD = "oa-general-write"
 DEFAULT_UPSTREAM = "open_oa"
 # 旧会话 / 旧 Tool 上游标识兼容
 LEGACY_UPSTREAM = "office"
@@ -77,6 +86,43 @@ def business_hint(body: object, max_len: int = MAX_HINT) -> str:
     if not text or _GENERIC_RE.match(text):
         return ""
     return redact_secrets(text, max_len)
+
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_H12_RE = re.compile(r"<h[12][^>]*>(.*?)</h[12]>", re.I | re.S)
+# ThinkPHP / 常见 PHP 错误页：SQLSTATE… 或 Exception: …
+_HTML_EXC_RE = re.compile(
+    r"(SQLSTATE\[[^\]]+\]:[^<\n]+|(?:PDOException|ErrorException|Error|Exception)\s*:\s*[^<\n]+)",
+    re.I,
+)
+# open-oa ViewHandle 通用标题，正文 h1/h2 才有业务原因（如「网关密钥无效」）
+_GENERIC_HTML_TITLE_RE = re.compile(
+    r"(?i)^(500\s*)?页面错误|internal server error|error|ok|success$",
+)
+
+
+def _extract_html_error(raw: str, max_len: int = 400) -> str:
+    """从 HTML 错误页抽出可读原因（异常摘要 / h1h2 业务文案 / title）。"""
+    if not raw or "<" not in raw:
+        return ""
+    text = html.unescape(raw)
+    m = _HTML_EXC_RE.search(text)
+    if m:
+        return redact_secrets(" ".join(m.group(1).split()), max_len)
+    # 优先取非数字、非通用标题的 h1/h2（ThinkPHP 业务异常页）
+    for hm in _H12_RE.finditer(text):
+        piece = " ".join(_TAG_RE.sub(" ", hm.group(1)).split()).strip()
+        if not piece or piece.isdigit() or _GENERIC_HTML_TITLE_RE.match(piece):
+            continue
+        return redact_secrets(piece, max_len)
+    t = _TITLE_RE.search(text)
+    if t:
+        title = " ".join(_TAG_RE.sub(" ", t.group(1)).split())
+        if title and not _GENERIC_HTML_TITLE_RE.match(title):
+            return redact_secrets(title, max_len)
+        if title:
+            return redact_secrets(title, max_len)
+    return ""
 
 
 class OpenOaError(Exception):
@@ -167,18 +213,25 @@ class OpenOaClient:
             )
         except ConnectorError as exc:
             message = exc.message
+            user_message = exc.user_message or ""
             if not json_decode_ok and resp.status_code < 400:
+                # HTTP 200 却是 HTML（如 ThinkPHP 未捕获异常页）：抽出标题/异常摘要，便于测调看见真实原因
+                extracted = _extract_html_error(resp.text or "")
                 ct = (resp.headers.get("content-type") or "").split(";")[0].strip()
-                snippet = " ".join((resp.text or "").split())[:180]
-                message = (
-                    f"open-oa 返回非 JSON（HTTP {resp.status_code}，"
-                    f"Content-Type={ct or '未知'}，URL={resp.url}，正文摘要：{snippet or '（空）'}）"
-                )
+                if extracted:
+                    message = extracted
+                    user_message = extracted
+                else:
+                    snippet = " ".join((resp.text or "").split())[:180]
+                    message = (
+                        f"open-oa 返回非 JSON（HTTP {resp.status_code}，"
+                        f"Content-Type={ct or '未知'}，URL={resp.url}，正文摘要：{snippet or '（空）'}）"
+                    )
             raise OpenOaError(
                 exc.code,
                 message,
                 exc.http_status,
-                user_message=exc.user_message,
+                user_message=user_message,
             ) from exc
 
     def mint(self, oa: str, gateway_secret: str | None) -> MintResult:
@@ -215,19 +268,45 @@ class OpenOaClient:
         return MintResult(str(data["authorization"]), int(uid) if uid is not None else None, oa, max(0, ttl),
                           str(data.get("display_name") or oa))
 
-    def get(self, path: str, params: dict, authorization: str, timeout: float | None = None) -> OpenOaResponse:
-        resp, ms = self._send("GET", path, params=params, headers={"Authorization": authorization}, timeout=timeout)
+    def get(self, path: str, params: dict, authorization: str, timeout: float | None = None,
+            extra_headers: dict | None = None, request_charset: str | None = None) -> OpenOaResponse:
+        from oa_agent.executor.param_wire import encode_query_string
+
+        headers = {"Authorization": authorization}
+        if extra_headers:
+            headers.update({k: v for k, v in extra_headers.items() if v})
+        # 按字符集手写 query，避免默认 UTF-8 导致 OA GBK 乱码
+        charset = (request_charset or "utf-8").strip() or "utf-8"
+        qs = encode_query_string(params or {}, charset)
+        url = f"{path}?{qs}" if qs else path
+        resp, ms = self._send("GET", url, headers=headers, timeout=timeout)
         data, hint = self._unwrap(resp)
         return OpenOaResponse(data, resp.status_code, ms, hint)
 
     def post(self, path: str, body: dict, authorization: str, *, timeout: float | None = None,
-             idempotency_key: str | None = None, extra_headers: dict | None = None) -> OpenOaResponse:
+             idempotency_key: str | None = None, extra_headers: dict | None = None,
+             content_type: str | None = None, params: dict | None = None,
+             request_charset: str | None = None) -> OpenOaResponse:
+        """POST：默认 JSON body；content_type=form-urlencoded 时按 request_charset 编码。"""
+        from oa_agent.executor.param_wire import encode_query_string, encode_www_form
+
         headers = {"Authorization": authorization}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         if extra_headers:
             headers.update({k: v for k, v in extra_headers.items() if v})
-        resp, ms = self._send("POST", path, json=body, headers=headers, timeout=timeout)
+        charset = (request_charset or "utf-8").strip() or "utf-8"
+        qs = encode_query_string(params, charset)
+        url = f"{path}?{qs}" if qs else path
+        ct = (content_type or "").strip().lower()
+        if ct.startswith("application/x-www-form-urlencoded") or ct.endswith("form-urlencoded"):
+            raw, form_ct = encode_www_form(body or {}, charset)
+            headers = {**headers, "Content-Type": form_ct}
+            resp, ms = self._send("POST", url, content=raw, headers=headers, timeout=timeout)
+        else:
+            resp, ms = self._send(
+                "POST", url, json=body or {}, headers=headers, timeout=timeout,
+            )
         data, hint = self._unwrap(resp)
         return OpenOaResponse(data, resp.status_code, ms, hint)
 
@@ -277,11 +356,12 @@ class OpenOaClient:
         method: str,
         oa: str,
         args: dict,
-        call: str = "one_by_params",
+        call: str = "named_args",
         op: str = "read",
         gateway_secret: str,
         idempotency_key: str = "",
         timeout: float | None = None,
+        identity_args: dict | None = None,
     ):
         """向导：指定测试员工真调一次。"""
         headers = self._gateway_headers(gateway_secret)
@@ -290,8 +370,9 @@ class OpenOaClient:
             "method": method,
             "oa": oa,
             "args": args or {},
-            "call": call or "one_by_params",
+            "call": call or "named_args",
             "op": op or "read",
+            "identity_args": dict(identity_args or {}),
         }
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
@@ -304,6 +385,62 @@ class OpenOaClient:
         )
         data, _ = self._unwrap(resp)
         return data
+
+
+def is_oa_web_upstream(upstream: str | None) -> bool:
+    """业务上游标识是否为 OA Web（须走 invoke.php）。"""
+    return (upstream or "").strip() == OA_WEB_UPSTREAM_KEY
+
+
+def resolve_oa_web_target(*, invoke_target: str = "", path: str = "") -> str:
+    """解析 include 目标：优先 invoke_target，否则用接口 path（排除 invoke.php 自身）。"""
+    target = (invoke_target or "").strip().replace("\\", "/").lstrip("/")
+    if target:
+        return target
+    raw = (path or "").strip().replace("\\", "/").lstrip("/")
+    if not raw:
+        return ""
+    if raw.rstrip("/") == OA_WEB_INVOKE_PATH.strip("/").lstrip("/"):
+        return ""
+    return raw
+
+
+def sign_confirm_assertion(
+    *,
+    oa: str,
+    action: str,
+    secret: str,
+    uid: int | None = None,
+    ttl_seconds: int = 120,
+) -> str:
+    """签发 OA Web invoke 写确认 HMAC（复用 assertion 密钥；iss/aud 与登录断言区分）。"""
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import secrets
+    import time
+
+    if not secret:
+        raise OpenOaError("OA_NOT_CONFIGURED", "未配置 OA assertion HMAC 密钥")
+    clean_oa = (oa or "").strip()
+    clean_action = (action or "").strip()
+    if not clean_oa or not clean_action:
+        raise OpenOaError("INVALID_ARGUMENT", "确认断言缺少 oa 或 action")
+    ttl = max(30, min(int(ttl_seconds or 120), 300))
+    payload = {
+        "oa": clean_oa,
+        "action": clean_action,
+        "exp": int(time.time()) + ttl,
+        "nonce": secrets.token_hex(16),
+        "iss": CONFIRM_ISS,
+        "aud": CONFIRM_AUD,
+    }
+    if uid is not None:
+        payload["uid"] = int(uid)
+    body = base64.urlsafe_b64encode(json.dumps(payload, ensure_ascii=False).encode()).decode().rstrip("=")
+    sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return body + "." + sig
 
 
 OfficeApiClient = OpenOaClient

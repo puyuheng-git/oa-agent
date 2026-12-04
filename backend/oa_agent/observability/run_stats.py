@@ -16,7 +16,8 @@ from datetime import date, datetime, timedelta, timezone
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from oa_agent.db.models import Run
+from oa_agent.db.models import ConversationMessage, Run
+from oa_agent.identity.employee_profile import load_employee_profiles
 from oa_agent.runtime.run_service import (
     CANCEL_REQUESTED,
     CANCELLED,
@@ -89,11 +90,37 @@ def sum_tokens(usage_lists: list[list]) -> dict | None:
             "completion_tokens": completion, "total_tokens": total}
 
 
+def rank_token_users(
+    oa_usages: dict[str, list],
+    *,
+    limit: int = 5,
+    profiles: dict[str, dict[str, str]] | None = None,
+) -> list[dict]:
+    leaders: list[dict] = []
+    prof_map = profiles or {}
+    for oa, lists in oa_usages.items():
+        summed = sum_tokens(lists)
+        if not summed:
+            continue
+        prof = prof_map.get(oa, {})
+        leaders.append({
+            "oa": oa,
+            "display_name": prof.get("display_name") or oa,
+            "department": prof.get("department") or "",
+            "prompt_tokens": summed["prompt_tokens"],
+            "completion_tokens": summed["completion_tokens"],
+            "total_tokens": summed["total_tokens"],
+            "runs_with_usage": summed["runs_with_usage"],
+        })
+    leaders.sort(key=lambda x: (-x["total_tokens"], x["oa"]))
+    return leaders[:limit]
+
+
 def compute_stats(db: Session, tenant_id: str, start: datetime, end: datetime, now: datetime,
                   stuck_threshold_seconds: int, p95_min_samples: int = P95_MIN_SAMPLES) -> dict:
     rows = db.execute(
         sa.select(Run.run_status, Run.started_at, Run.last_event_at, Run.ended_at, Run.duration_ms,
-                  Run.tool_call_count, Run.model_call_count, Run.usage_json)
+                  Run.tool_call_count, Run.model_call_count, Run.usage_json, Run.oa, Run.thread_id)
         .where(Run.tenant_id == tenant_id, Run.started_at >= start, Run.started_at < end)
     ).all()
 
@@ -103,12 +130,18 @@ def compute_stats(db: Session, tenant_id: str, start: datetime, end: datetime, n
     stuck_before = now - timedelta(seconds=stuck_threshold_seconds)
     stuck = tool_calls = model_calls = 0
     usages = []
+    oas: set[str] = set()
+    thread_ids: set[str] = set()
+    oa_usages: dict[str, list] = {}
     for r in rows:
         by_status[r.run_status] = by_status.get(r.run_status, 0) + 1
         tool_calls += r.tool_call_count or 0
         model_calls += r.model_call_count or 0
+        oas.add(r.oa)
+        thread_ids.add(r.thread_id)
         if r.usage_json:
             usages.append(r.usage_json)
+            oa_usages.setdefault(r.oa, []).append(r.usage_json)
         if r.run_status == RUNNING and (r.last_event_at or r.started_at) < stuck_before:
             stuck += 1
         if r.run_status in ENDED_STATUSES:
@@ -120,6 +153,26 @@ def compute_stats(db: Session, tenant_id: str, start: datetime, end: datetime, n
 
     denominator = sum(by_status[s] for s in RATE_STATUSES)
     durations.sort()
+    msg_filters = (
+        ConversationMessage.tenant_id == tenant_id,
+        ConversationMessage.created_at >= start,
+        ConversationMessage.created_at < end,
+    )
+    messages = db.scalar(
+        sa.select(sa.func.count()).select_from(ConversationMessage).where(*msg_filters)
+    ) or 0
+    user_by_channel = {
+        (ch or ""): int(n)
+        for ch, n in db.execute(
+            sa.select(ConversationMessage.channel, sa.func.count())
+            .where(*msg_filters, ConversationMessage.role == "user")
+            .group_by(ConversationMessage.channel)
+        ).all()
+    }
+    user_messages_oa_web = user_by_channel.get("oa_web", 0)
+    user_messages_wecom = user_by_channel.get("wecom", 0)
+    user_messages = sum(user_by_channel.values())
+    user_messages_other = user_messages - user_messages_oa_web - user_messages_wecom
     return {
         "range": {"start": start, "end": end},
         "total": len(rows),
@@ -137,6 +190,16 @@ def compute_stats(db: Session, tenant_id: str, start: datetime, end: datetime, n
         "tool_calls": tool_calls,
         "model_calls": model_calls,
         "tokens": sum_tokens(usages),
+        "active_users": len(oas),
+        "threads": len(thread_ids),
+        "messages": int(messages),
+        "user_messages": int(user_messages),
+        "user_messages_oa_web": int(user_messages_oa_web),
+        "user_messages_wecom": int(user_messages_wecom),
+        "user_messages_other": int(user_messages_other),
+        "token_leaders": rank_token_users(
+            oa_usages, limit=5, profiles=load_employee_profiles(db, tenant_id, set(oa_usages)),
+        ),
         "daily": [
             {"date": d.isoformat(), "total": sum(c.values()), **{s: c.get(s, 0) for s in (SUCCEEDED, FAILED, TIMED_OUT)}}
             for d, c in sorted(daily.items())

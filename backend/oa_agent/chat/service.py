@@ -376,13 +376,27 @@ def employee_session(rt: AppRuntime, run: Run) -> tuple[ChatSession | None, dict
 
 # ---- 对话入口 ----
 
+def effective_message_max_chars(rt: AppRuntime) -> int:
+    """员工入口可用字数：按当前默认模型输入预算换算，并与滥用兜底取小。"""
+    from oa_agent.runtime.context_budget import entry_max_chars
+    from oa_agent.runtime.llm import resolve_model
+
+    try:
+        with rt.session() as db:
+            cfg = resolve_model(db, rt.vault, rt.tenant_id)
+            return entry_max_chars(cfg.params if cfg else None)
+    except Exception:  # noqa: BLE001 — 解析模型失败时仍允许对话，用兜底上限
+        return entry_max_chars(None)
+
+
 def guard_message(rt: AppRuntime, session: ChatSession, message: str, client_msg_id: str,
                   attachment_ids: list[str] | None = None) -> None:
     if not message.strip() and not attachment_ids:
         raise AppError(422, "VALIDATION_ERROR", "消息不能为空")
-    max_chars = int(setting(rt, "chat", "message_max_chars"))
+    # 仅滥用兜底 / 模型窗口换算上限；超长内容在调用模型前按预算压缩，不在此用固定 500/2000 拒绝
+    max_chars = effective_message_max_chars(rt)
     if message.strip() and len(message) > max_chars:
-        raise AppError(422, "VALIDATION_ERROR", f"消息不能超过 {max_chars} ")
+        raise AppError(422, "VALIDATION_ERROR", f"消息不能超过 {max_chars} 字")
     try:
         with rt.session() as db:
             if threads.get_owned(db, thread_id=session.thread_id, oa=session.oa) is None:
@@ -612,12 +626,15 @@ def _build_write_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession)
     return travel_reimburse_submit.WriteRunContext(
         recorder=rec,
         identity=_identity_for_run(session, rec),
-        read_executor=ToolExecutor(rt.engine.live_registry, tool_clients(rt),
-                                   int(setting(rt, "oa", "tool_remark_max_chars")),
-                                   mcp_client=get_mcp_client(rt),
-                                   builtin_runtime=build_builtin_runtime(rt),
-                                   hub=tool_connectors(rt),
-                                   gateway_secret=load_settings(rt, "oa").get("gateway_secret")),
+        read_executor=ToolExecutor(
+            rt.engine.live_registry, tool_clients(rt),
+            int(setting(rt, "oa", "tool_remark_max_chars")),
+            mcp_client=get_mcp_client(rt),
+            builtin_runtime=build_builtin_runtime(rt),
+            hub=tool_connectors(rt),
+            gateway_secret=load_settings(rt, "oa").get("gateway_secret"),
+            assertion_hmac_secret=load_settings(rt, "oa").get("assertion_hmac_secret"),
+        ),
         write_executor=WriteToolExecutor(tool_clients(rt)),
         runs=rt.engine.runs,
         tenant_id=rt.tenant_id,
@@ -741,12 +758,15 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
         on_delta=on_delta,
         recorder=rec,
         identity=_identity_for_run(session, rec),
-        executor=ToolExecutor(rt.engine.live_registry, tool_clients(rt),
-                              int(setting(rt, "oa", "tool_remark_max_chars")),
-                              mcp_client=get_mcp_client(rt),
-                              builtin_runtime=build_builtin_runtime(rt),
-                              hub=tool_connectors(rt),
-                              gateway_secret=load_settings(rt, "oa").get("gateway_secret")),
+        executor=ToolExecutor(
+            rt.engine.live_registry, tool_clients(rt),
+            int(setting(rt, "oa", "tool_remark_max_chars")),
+            mcp_client=get_mcp_client(rt),
+            builtin_runtime=build_builtin_runtime(rt),
+            hub=tool_connectors(rt),
+            gateway_secret=load_settings(rt, "oa").get("gateway_secret"),
+            assertion_hmac_secret=load_settings(rt, "oa").get("assertion_hmac_secret"),
+        ),
         today=datetime.now(CHINA_TZ).date(),
         model=model,
         model_pairs=_pairs_for(model, _model_pairs(rt, cfg)),

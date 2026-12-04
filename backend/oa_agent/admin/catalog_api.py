@@ -26,8 +26,8 @@ from oa_agent.integrations.open_oa import (
 from oa_agent.executor import apipost
 from oa_agent.executor.builtin_catalog import TEXT_RESULT_FIELDS, TEXT_RESULT_KIND, builtin_guide
 from oa_agent.executor.catalog import (
-    OrphanToolError, assert_tool_bound_for_enable, canonical_hash, compare,
-    enabled_orphans_after_skill_tools, iter_skill_tool_bindings,
+    canonical_hash, compare, enabled_orphans_after_skill_tools, is_orphan_tool,
+    iter_skill_tool_bindings,
     normalize_open_oa_catalog_item, normalize_skill, normalize_tool_form,
     recover_open_oa_invoke_schema, registration_blockers, skill_category_kind_errors,
 )
@@ -69,7 +69,7 @@ with warnings.catch_warnings():
 
 
 class ToolIn(ReasonIn):
-    """后台表单只开"GET 只读、低风险、免确认的查"Tool"""
+    """后台表单：GET/POST HTTP；或 OA Web invoke_target；或 open-oa invoke_*。"""
 
     name: str = Field(max_length=64)
     summary: str = Field(max_length=255)
@@ -79,11 +79,18 @@ class ToolIn(ReasonIn):
     path: str = Field(max_length=255)
     timeout_seconds: float = 10
     inject_identity_fields: list[str] = Field(default_factory=list)
+    identity_bindings: list[dict[str, str]] | None = None
     top_level_fields: list[str] = Field(default_factory=list)
     query_params_field: str | None = Field(None, max_length=64)
     identity_params: dict[str, str] = Field(default_factory=dict)
     model_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     result: ToolResultIn
+    invoke_service: str = Field("", max_length=128)
+    invoke_method: str = Field("", max_length=128)
+    invoke_call: str = Field("named_args", max_length=32)
+    invoke_target: str = Field("", max_length=255)
+    content_type: str = Field("", max_length=64)
+    request_charset: str = Field("", max_length=16)
 
 
 class ApipostIn(BaseModel):
@@ -102,9 +109,42 @@ class ExportWizardDescribeIn(ExportWizardServiceIn):
 class ExportWizardProbeIn(ExportWizardDescribeIn):
     oa: str = Field(min_length=1, max_length=64)
     args: dict[str, Any] = Field(default_factory=dict)
-    call: str = Field(default="one_by_params", max_length=32)
+    call: str = Field(default="named_args", max_length=32)
     op: str = Field(default="read", max_length=16)
     idempotency_key: str = Field(default="", max_length=128)
+    # 强制身份：写入参数名 → 值（如 userId / oa），不写死键名
+    identity_args: dict[str, str] = Field(default_factory=dict)
+    # 与运行时 ToolSpec.identity_params 同形；服务端按会话 oa 补齐 identity_args
+    identity_params: dict[str, str] = Field(default_factory=dict)
+
+
+class HttpProbeIn(BaseModel):
+    """普通 HTTP Tool 测调：按表单契约 mint 测试员工身份并向所选上游发请求。"""
+
+    oa: str = Field(min_length=1, max_length=64)
+    args: dict[str, Any] = Field(default_factory=dict)
+    upstream: str = Field(default=DEFAULT_UPSTREAM, max_length=32)
+    path: str = Field(min_length=1, max_length=255)
+    method: str = Field(default="GET", max_length=8)
+    timeout_seconds: float = Field(default=10, ge=1, le=60)
+    inject_identity_fields: list[str] = Field(default_factory=list)
+    identity_bindings: list[dict[str, str]] | None = None
+    top_level_fields: list[str] = Field(default_factory=list)
+    query_params_field: str | None = Field(None, max_length=64)
+    identity_params: dict[str, str] = Field(default_factory=dict)
+    model_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    invoke_target: str = Field("", max_length=255)
+    content_type: str = Field("", max_length=64)
+    request_charset: str = Field("", max_length=16)
+
+
+class EnrichSchemaIn(BaseModel):
+    """测调成功后用默认 LLM 生成完整 Tool schema 候选。"""
+
+    probe_args: dict[str, Any] = Field(default_factory=dict)
+    probe_data: Any = None
+    draft: dict[str, Any] = Field(default_factory=dict)
+    include_skill: bool = True
 
 
 class ExportWizardSaveIn(ReasonIn):
@@ -114,7 +154,7 @@ class ExportWizardSaveIn(ReasonIn):
     method: str = Field(min_length=1, max_length=128)
     oa: str = Field(min_length=1, max_length=64)
     args: dict[str, Any] = Field(default_factory=dict)
-    call: str = Field(default="one_by_params", max_length=32)
+    call: str = Field(default="named_args", max_length=32)
     op: str = Field(default="read", max_length=16)
     risk: str = Field(default="low", max_length=16)
     name: str = Field(min_length=1, max_length=64)
@@ -122,13 +162,15 @@ class ExportWizardSaveIn(ReasonIn):
     model_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     result: ToolResultIn = Field(default_factory=ToolResultIn)
     idempotency_key: str = Field(default="", max_length=128)
+    identity_args: dict[str, str] = Field(default_factory=dict)
+    identity_params: dict[str, str] = Field(default_factory=dict)
 
 
 class SkillIn(ReasonIn):
     name: str = Field(max_length=64)
     display_name: str = Field(min_length=1, max_length=128)
     description: str = Field(max_length=2000)
-    instructions: str = Field("", max_length=2000)
+    instructions: str = Field("", max_length=100_000)
     examples: list[str] = Field(default_factory=list, max_length=10)
     tools: list[str] = Field(min_length=1, max_length=20)
     # 空串不限制 Tool.kind；写入 content_json.category
@@ -188,8 +230,8 @@ def _office_guide(tool: Tool, schema: dict | None) -> dict:
         "kind": "office",
         "summary": tool.summary or schema.get("summary") or "",
         "how": (
-            "调用时由 ToolExecutor 用员工会话里的 OA token，向所选上游 office-api 发 HTTP；"
-            "路径只存相对 path，完整 URL 由上游 base_url 拼出。业务授权与校验在 office-api / Service，"
+            "调用时由 ToolExecutor 用员工会话里的 OA token，向所选业务上游发 HTTP；"
+            "路径只存相对 path，完整 URL 由上游 base_url 拼出。业务授权与校验在上游 / Service，"
             "本系统不访问 OA 业务库，模型输出不参与权限判定。"
         ),
         "constraints": [
@@ -197,13 +239,18 @@ def _office_guide(tool: Tool, schema: dict | None) -> dict:
             "只允许契约内 method + path + 参数白名单",
             "结果按 result.fields 白名单回图",
         ],
-        "http": {"method": method, "path": path, "upstream": upstream,
-                 "timeout_seconds": schema.get("timeout_seconds")},
+        "http": {
+            "method": method,
+            "path": path,
+            "upstream": upstream,
+            "timeout_seconds": schema.get("timeout_seconds"),
+            "invoke_target": schema.get("invoke_target") or None,
+        },
         "model_params": dict(schema.get("model_params") or {}),
         "identity_params": dict(schema.get("identity_params") or {}),
         "result": dict(schema.get("result") or {}),
-        "runtime": "OfficeApiClient（员工 token）",
-        "edit_hint": "可在本页编辑 method/path/参数与结果字段，并走版本激活。",
+        "runtime": "业务上游 HTTP（员工 token；OA Web invoke 另带网关密钥与 target）",
+        "edit_hint": "可在本页编辑 method/path/参数与结果字段，并走版本激活；复用 general 旧口时填 invoke_target。",
     }
 
 
@@ -300,13 +347,19 @@ def _tool_guide(ctx: AdminCtx, tool: Tool, schema: dict | None) -> dict | None:
     return _office_guide(tool, schema)
 
 
-def _tool_view(ctx: AdminCtx, tool: Tool) -> dict:
+def _tool_view(ctx: AdminCtx, tool: Tool, *, skill_bound: bool | None = None) -> dict:
     current = ctx.db.get(ToolVersion, tool.current_version_id) if tool.current_version_id else None
     schema = current.schema_json if current else {}
     blockers = registration_blockers(tool, current is not None, schema.get("method"))
     pending = ctx.db.get(ToolVersion, tool.pending_version_id) if tool.pending_version_id else None
+    kind = tool.kind or "office"
+    # builtin 不要求绑 Skill；其余未传入 skill_bound 时按引用表现算
+    if skill_bound is None:
+        skill_bound = kind == "builtin" or not is_orphan_tool(
+            ctx.db, ctx.runtime.tenant_id, tool.name, kind,
+        )
     return {
-        "name": tool.name, "kind": tool.kind or "office",
+        "name": tool.name, "kind": kind,
         "summary": tool.summary, "method": schema.get("method"), "path": schema.get("path"),
         "upstream": schema.get("upstream", DEFAULT_UPSTREAM) if current else None,
         "source_file": tool.source_file, "enabled": tool.enabled,
@@ -318,9 +371,10 @@ def _tool_view(ctx: AdminCtx, tool: Tool) -> dict:
         "sandbox_policy": dict(tool.sandbox_policy_json or {}) or None,
         "registered": ctx.runtime.engine.registry.get(tool.name) is not None,
         "unregistered_reasons": blockers,
+        "skill_bound": bool(skill_bound),
         "current_version_no": _version_no(ctx, tool.current_version_id),
-        "pending_version_no": pending.version_no if pending else None,
-        "pending_compat": pending.compat_level if pending else None,
+        "pending_version_no": None,
+        "pending_compat": None,
         "last_sync_at": tool.last_sync_at, "last_sync_result": tool.last_sync_result,
         "last_sync_error": tool.last_sync_error, "updated_by": tool.updated_by, "updated_at": tool.updated_at,
     }
@@ -335,7 +389,7 @@ def _upstreams(ctx: AdminCtx) -> list[dict]:
     base = values.get("office_api_base_url") or values.get("mint_base_url")
     out = []
     if base:
-        out.append({"key": DEFAULT_UPSTREAM, "label": "office-api", "base_url": base})
+        out.append({"key": DEFAULT_UPSTREAM, "label": "open-oa", "base_url": base})
     out.extend(values.get("extra_upstreams") or [])
     return out
 
@@ -347,12 +401,18 @@ def list_tools(kind: Literal["office", "open_oa_invoke", "builtin", "mcp"] | Non
     if kind:
         stmt = stmt.where(Tool.kind == kind)
     tools = ctx.db.scalars(stmt.order_by(Tool.name)).all()
+    bindings = iter_skill_tool_bindings(ctx.db, ctx.runtime.tenant_id)
     oa = ctx.runtime.settings_svc.view(ctx.db, "oa")["values"]
     default_key = (oa.get("default_upstream_key") or DEFAULT_UPSTREAM).strip() or DEFAULT_UPSTREAM
     ups = _upstreams(ctx)
     if ups and default_key not in {u["key"] for u in ups}:
         default_key = ups[0]["key"]
-    return {"items": [_tool_view(ctx, t) for t in tools], "upstreams": ups, "default_upstream_key": default_key}
+    items = []
+    for t in tools:
+        kind_val = t.kind or "office"
+        bound = kind_val == "builtin" or t.name in bindings
+        items.append(_tool_view(ctx, t, skill_bound=bound))
+    return {"items": items, "upstreams": ups, "default_upstream_key": default_key}
 
 
 @tools_router.get("/orphans")
@@ -382,8 +442,8 @@ def tool_detail(name: str, ctx: AdminCtx = Depends(admin_read(TOOL))):
     versions = ctx.db.scalars(sa.select(ToolVersion).where(ToolVersion.tool_id == tool.id)
                               .order_by(ToolVersion.version_no.desc())).all()
     out["versions"] = [{"version_no": v.version_no, "spec_version": v.spec_version, "schema_hash": v.schema_hash[:16],
-                        "compat_level": v.compat_level, "created_by": v.created_by, "created_at": v.created_at,
-                        "is_current": v.id == tool.current_version_id, "is_pending": v.id == tool.pending_version_id}
+                        "created_by": v.created_by, "created_at": v.created_at,
+                        "is_current": v.id == tool.current_version_id, "is_pending": False}
                        for v in versions]
     current = next((v for v in versions if v.id == tool.current_version_id), None)
     schema = current.schema_json if current else None
@@ -403,7 +463,7 @@ def _tool_version(ctx: AdminCtx, tool: Tool, no: int) -> ToolVersion:
 def tool_version(name: str, version_no: int, ctx: AdminCtx = Depends(admin_read(TOOL))):
     v = _tool_version(ctx, _get_tool(ctx, name), version_no)
     return {"version_no": v.version_no, "spec_version": v.spec_version, "schema": v.schema_json,
-            "schema_hash": v.schema_hash, "compat_level": v.compat_level, "diff": v.diff_json,
+            "schema_hash": v.schema_hash, "diff": v.diff_json,
             "created_by": v.created_by, "created_at": v.created_at}
 
 
@@ -412,7 +472,7 @@ def tool_diff(name: str, from_no: int, to_no: int, ctx: AdminCtx = Depends(admin
     tool = _get_tool(ctx, name)
     a, b = _tool_version(ctx, tool, from_no), _tool_version(ctx, tool, to_no)
     level, diff = compare(a.schema_json, b.schema_json)
-    return {"from": from_no, "to": to_no, "compat_level": level, "changes": diff}
+    return {"from": from_no, "to": to_no, "result": level, "changes": diff}
 
 
 def _upstream_configured(ctx: AdminCtx, upstream: str) -> bool:
@@ -573,12 +633,19 @@ def _open_oa_wizard_client(ctx: AdminCtx) -> tuple[OpenOaClient, str]:
 
 
 def _wizard_upstream_error(exc: OpenOaError) -> AppError:
-    return AppError(
-        502,
-        "IMPORT_FAILED",
-        f"调用 open-oa 失败：{exc.message}。"
-        "请核对 mint_base_url 与 AGENT_GATEWAY_SECRET 是否与 open-oa 一致。",
-    )
+    """向导/测调上游失败：优先展示上游真实错误；仅配置类问题才提示核对 mint/密钥。"""
+    detail = (exc.user_message or exc.message or "").strip() or "未知错误"
+    config_codes = {
+        "OFFICE_API_NOT_CONFIGURED",
+        "MINT_FAILED",
+        "OPEN_OA_NOT_CONFIGURED",
+    }
+    # 登录/密钥类失败才附配置核对提示；业务/SQL/非 JSON 正文本身已是实际原因
+    if exc.code in config_codes or "AGENT_GATEWAY_SECRET" in detail or "未配置" in detail:
+        msg = f"调用 open-oa 失败：{detail}。请核对 mint_base_url 与 AGENT_GATEWAY_SECRET 是否与 open-oa 一致。"
+    else:
+        msg = f"调用业务接口失败：{detail}"
+    return AppError(502, "IMPORT_FAILED", msg)
 
 
 def _added_invoke_methods(ctx: AdminCtx, service: str) -> dict[str, str]:
@@ -638,26 +705,271 @@ def export_wizard_describe(body: ExportWizardDescribeIn, ctx: AdminCtx = Depends
 
 @tools_router.post("/export-wizard/probe")
 def export_wizard_probe(body: ExportWizardProbeIn, ctx: AdminCtx = Depends(admin_write(TOOL))):
-    """向导：指定测试员工试调。"""
+    """向导：指定测试员工试调（身份注入与运行时 collect_open_oa_identity_args 同源）。"""
+    from oa_agent.executor.executor import Identity, collect_open_oa_identity_args
+    from oa_agent.executor.registry import ToolSpec
+
     client, secret = _open_oa_wizard_client(ctx)
     ctx.db.rollback()
-    call = body.call.strip() or "one_by_params"
+    call = body.call.strip() or "named_args"
+    oa = body.oa.strip()
     # 整包 call 摊平 params|data，避免业务方法多套一层
     args = unwrap_bag_args(call, dict(body.args or {}))
+    # 前端显式 identity_args 优先；缺省时按 identity_params 用测试 OA 注入（与问答执行一致）
+    identity_args = {
+        str(k).strip(): str(v)
+        for k, v in (body.identity_args or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    identity_params = {
+        str(k).strip(): (str(v).strip() or "oa")
+        for k, v in (body.identity_params or {}).items()
+        if str(k).strip()
+    }
+    if identity_params:
+        probe_spec = ToolSpec(
+            name="export_probe_tmp",
+            method="POST",
+            path="/",
+            version="probe",
+            schema_hash="probe",
+            risk_level="low",
+            requires_confirmation=False,
+            timeout_seconds=10.0,
+            inject_identity_fields=(),
+            top_level_fields=(),
+            query_params_field=None,
+            model_params={},
+            result_kind="object",
+            result_fields=(),
+            identity_params=identity_params,
+        )
+        identity = Identity(oa=oa, authorization="")
+        auto_args = collect_open_oa_identity_args(probe_spec, identity)
+        for key, val in auto_args.items():
+            identity_args.setdefault(key, val)
+    # 业务 args 去掉身份写入键，避免与注入双源
+    for key in list(identity_args):
+        args.pop(key, None)
     try:
         data = client.probe_export(
             service=body.service.strip(),
             method=body.method.strip(),
-            oa=body.oa.strip(),
+            oa=oa,
             args=args,
             call=call,
             op=body.op.strip() or "read",
             gateway_secret=secret,
             idempotency_key=body.idempotency_key.strip(),
+            identity_args=identity_args,
         )
     except OpenOaError as exc:
         raise _wizard_upstream_error(exc) from exc
     return {"data": data}
+
+
+def _http_probe_spec(body: HttpProbeIn):
+    """从表单契约片段构造临时 ToolSpec，供 build_request 与运行时一致。"""
+    from oa_agent.executor.catalog import synthesize_identity_bindings, to_tool_spec
+    from oa_agent.integrations.open_oa import (
+        OA_WEB_UPSTREAM_KEY,
+        is_oa_web_upstream,
+        resolve_oa_web_target,
+    )
+
+    upstream = (body.upstream or DEFAULT_UPSTREAM).strip() or DEFAULT_UPSTREAM
+    inv_target = (body.invoke_target or "").strip().replace("\\", "/").lstrip("/")
+    path = body.path.strip()
+    method = (body.method or "GET").upper()
+    # 上游 oa：path 即旧 php；出站固定 invoke.php
+    if is_oa_web_upstream(upstream) and not inv_target:
+        inv_target = resolve_oa_web_target(path=path)
+    is_oa_web = bool(inv_target) or is_oa_web_upstream(upstream)
+    if is_oa_web:
+        if method not in ("GET", "POST"):
+            raise AppError(422, "VALIDATION_ERROR", "OA Web invoke 测调仅支持 GET/POST")
+        if not inv_target or ".." in inv_target or "://" in inv_target:
+            raise AppError(422, "VALIDATION_ERROR", "上游 oa 时须填写合法接口路径（旧 php 文件）")
+        path = "/" + inv_target.lstrip("/")
+        upstream = OA_WEB_UPSTREAM_KEY
+    else:
+        if not path.startswith("/") or path.startswith("//") or " " in path or "://" in path:
+            raise AppError(422, "VALIDATION_ERROR", "接口路径必须是以 / 开头的相对路径")
+        if method not in ("GET", "POST"):
+            raise AppError(422, "VALIDATION_ERROR", "HTTP 测调仅支持 GET/POST")
+    inject = [str(x) for x in (body.inject_identity_fields or []) if str(x).strip()]
+    bindings = body.identity_bindings
+    if bindings is None and inject:
+        bindings = synthesize_identity_bindings(inject)
+    is_write = is_oa_web and method == "POST"
+    ct = (body.content_type or "").strip()
+    if method == "POST":
+        if ct not in ("", "application/x-www-form-urlencoded", "application/json"):
+            raise AppError(422, "VALIDATION_ERROR", "content_type 不支持")
+        if not ct:
+            ct = "application/x-www-form-urlencoded"
+    else:
+        ct = ""
+    schema = {
+        "name": "http_probe_tmp",
+        "summary": "http probe",
+        "description": "",
+        "method": method,
+        "path": path,
+        "upstream": upstream,
+        "risk_level": "high" if is_write else "low",
+        "requires_confirmation": is_write,
+        "timeout_seconds": float(body.timeout_seconds or 10),
+        "inject_identity_fields": inject,
+        "top_level_fields": [str(x) for x in (body.top_level_fields or []) if str(x).strip()],
+        "query_params_field": (body.query_params_field or None),
+        "identity_params": {str(k): str(v) for k, v in (body.identity_params or {}).items()},
+        "identity_bindings": list(bindings or []),
+        "model_params": dict(body.model_params or {}),
+        "result": {"kind": "object", "fields": [], "labels": {}, "list_columns": []},
+    }
+    if ct:
+        schema["content_type"] = ct
+    raw_cs = (body.request_charset or "").strip().lower()
+    if raw_cs in ("gb2312",):
+        raw_cs = "gbk"
+    if raw_cs == "utf8":
+        raw_cs = "utf-8"
+    if raw_cs in ("gbk", "utf-8"):
+        schema["request_charset"] = raw_cs
+    else:
+        schema["request_charset"] = "utf-8" if ct == "application/json" else "gbk"
+    if is_oa_web:
+        schema["invoke_target"] = inv_target
+        schema["upstream"] = OA_WEB_UPSTREAM_KEY
+    return to_tool_spec(schema, "probe", 0, "http-probe", kind="office")
+
+
+@tools_router.post("/http-probe")
+def http_probe(body: HttpProbeIn, ctx: AdminCtx = Depends(admin_write(TOOL))):
+    """普通 HTTP Tool 测调：mint 测试员工 token，按契约注入身份后请求所选上游。"""
+    from oa_agent.chat import service as chat_service
+    from oa_agent.executor.executor import Identity, ToolError, validate_args
+    from oa_agent.integrations.open_oa import (
+        GATEWAY_SECRET_HEADER,
+        OA_WEB_CONFIRM_HEADER,
+        OA_WEB_INVOKE_PATH,
+        OA_WEB_TARGET_HEADER,
+        is_oa_web_upstream,
+        resolve_oa_web_target,
+        sign_confirm_assertion,
+    )
+
+    oa = body.oa.strip()
+    if not oa:
+        raise AppError(422, "VALIDATION_ERROR", "请填写测试员工 OA 账号")
+    spec = _http_probe_spec(body)
+    clients = chat_service.tool_clients(ctx.runtime)
+    upstream = spec.upstream or DEFAULT_UPSTREAM
+    client = clients.get(upstream) or clients.get(DEFAULT_UPSTREAM) or clients.get(LEGACY_UPSTREAM)
+    if client is None:
+        raise AppError(503, "UPSTREAM_NOT_CONFIGURED", f"未配置业务上游：{upstream}")
+    oa_cfg = chat_service.load_settings(ctx.runtime, "oa")
+    secret = oa_cfg.get("gateway_secret")
+    mint_client = chat_service.office_client(ctx.runtime)
+    ctx.db.rollback()
+    try:
+        minted = mint_client.mint(oa, secret)
+    except OpenOaError as exc:
+        raise AppError(502, "MINT_FAILED", f"签发测试员工令牌失败：{exc.message}") from exc
+    identity = Identity(oa=minted.oa or oa, authorization=minted.authorization)
+    try:
+        from oa_agent.executor.executor import build_wired_request
+
+        from oa_agent.executor.param_wire import normalize_request_charset
+
+        clean, _ = validate_args(spec, dict(body.args or {}))
+        inv_target = resolve_oa_web_target(
+            invoke_target=spec.invoke_target or "", path=spec.path or "",
+        )
+        use_oa_web = bool(inv_target) or is_oa_web_upstream(spec.upstream)
+        method = (spec.method or "GET").upper()
+        query, wired_body, content_type = build_wired_request(spec, clean, identity)
+        if use_oa_web and method == "POST" and not (content_type or "").strip():
+            content_type = "application/x-www-form-urlencoded"
+        charset = normalize_request_charset(spec.request_charset, content_type)
+        if use_oa_web:
+            # OA Web invoke：HTTP 固定 invoke.php，业务文件在 X-Agent-Target
+            if not secret:
+                raise AppError(503, "OA_NOT_CONFIGURED", "未配置 AGENT_GATEWAY_SECRET")
+            if not inv_target:
+                raise AppError(422, "VALIDATION_ERROR", "上游 oa 时须填写接口路径（旧 php 文件）")
+            extra = {
+                GATEWAY_SECRET_HEADER: secret,
+                OA_WEB_TARGET_HEADER: inv_target,
+            }
+            if method == "POST":
+                hmac_secret = oa_cfg.get("assertion_hmac_secret")
+                if not hmac_secret:
+                    raise AppError(503, "OA_NOT_CONFIGURED", "未配置 assertion HMAC，无法签发写确认断言")
+                assertion = sign_confirm_assertion(
+                    oa=identity.oa,
+                    action=spec.name,
+                    secret=hmac_secret,
+                )
+                extra[OA_WEB_CONFIRM_HEADER] = assertion
+                resp = client.post(
+                    OA_WEB_INVOKE_PATH, wired_body or clean, identity.authorization,
+                    timeout=spec.timeout_seconds, extra_headers=extra,
+                    content_type=content_type or "application/x-www-form-urlencoded",
+                    params=query or None,
+                    request_charset=charset,
+                )
+            else:
+                resp = client.get(
+                    OA_WEB_INVOKE_PATH, query, identity.authorization,
+                    timeout=spec.timeout_seconds, extra_headers=extra,
+                    request_charset=charset,
+                )
+        elif method == "POST":
+            resp = client.post(
+                spec.path, wired_body or {}, identity.authorization,
+                timeout=spec.timeout_seconds,
+                content_type=content_type,
+                params=query or None,
+                request_charset=charset,
+            )
+        else:
+            resp = client.get(
+                spec.path, query, identity.authorization, timeout=spec.timeout_seconds,
+                request_charset=charset,
+            )
+    except ToolError as exc:
+        raise AppError(422, exc.code, exc.message) from exc
+    except OpenOaError as exc:
+        detail = (exc.user_message or exc.message or "").strip() or "未知错误"
+        raise AppError(502, "IMPORT_FAILED", f"调用业务接口失败：{detail}") from exc
+    return {"data": resp.data}
+
+
+@tools_router.post("/enrich-schema")
+def enrich_schema(body: EnrichSchemaIn, ctx: AdminCtx = Depends(admin_write(TOOL))):
+    """测调成功后：用默认 LLM 生成完整 Tool schema 候选（不入库）。"""
+    from oa_agent.executor.schema_enrich import enrich_from_probe
+
+    model = _draft_model(ctx)
+    if model is None:
+        raise AppError(503, "LLM_NOT_CONFIGURED", "未配置默认对话模型，无法生成 Schema")
+    ctx.db.rollback()
+    try:
+        suggestion, skill, warnings = enrich_from_probe(
+            model, dict(body.draft or {}), dict(body.probe_args or {}), body.probe_data,
+        )
+    except ModelCallError as exc:
+        raise AppError(502, "LLM_FAILED", f"模型补全失败：{exc}") from exc
+    if not body.include_skill:
+        skill = None
+    with ctx.db.begin():
+        ctx.audit(
+            "tool.enrich_schema", "tool", str((body.draft or {}).get("name") or "draft"),
+            after={"has_skill": bool(skill), "field_count": len((suggestion or {}).get("fields") or [])},
+        )
+    return {"suggestion": suggestion, "skill": skill, "warnings": warnings}
 
 
 @tools_router.post("/export-wizard/upload-temp")
@@ -684,8 +996,13 @@ def export_wizard_save(body: ExportWizardSaveIn, ctx: AdminCtx = Depends(admin_w
         raise AppError(422, "VALIDATION_ERROR", "入库前须配置 result.fields")
     client, secret = _open_oa_wizard_client(ctx)
     ctx.db.rollback()
-    call = body.call.strip() or "one_by_params"
+    call = body.call.strip() or "named_args"
     args = unwrap_bag_args(call, dict(body.args or {}))
+    identity_args = {
+        str(k).strip(): str(v)
+        for k, v in (body.identity_args or {}).items()
+        if str(k).strip()
+    }
     try:
         client.probe_export(
             service=body.service.strip(),
@@ -696,6 +1013,7 @@ def export_wizard_save(body: ExportWizardSaveIn, ctx: AdminCtx = Depends(admin_w
             op=body.op.strip() or "read",
             gateway_secret=secret,
             idempotency_key=body.idempotency_key.strip(),
+            identity_args=identity_args,
         )
     except OpenOaError as exc:
         raise AppError(422, "PROBE_FAILED", f"测通失败，未入库：{exc.message}") from exc
@@ -728,6 +1046,11 @@ def export_wizard_save(body: ExportWizardSaveIn, ctx: AdminCtx = Depends(admin_w
             "labels": dict(body.result.labels or {}),
             "list_columns": list(body.result.list_columns or []),
             "schema": body.result.schema,
+        },
+        "identity_params": {
+            str(k).strip(): str(v).strip() or "oa"
+            for k, v in (body.identity_params or {}).items()
+            if str(k).strip()
         },
     }
     spec, errs = normalize_open_oa_catalog_item(item)
@@ -786,17 +1109,9 @@ def delete_tool(name: str, body: ReasonIn, ctx: AdminCtx = Depends(admin_write(T
 def _toggle(ctx: AdminCtx, name: str, enabled: bool, reason: str) -> dict:
     with ctx.db.begin():
         tool = _get_tool(ctx, name)
-        # 启用非 builtin 前必须已有 Skill 引用；停用不设这道闸
-        if enabled:
-            try:
-                assert_tool_bound_for_enable(
-                    ctx.db, ctx.runtime.tenant_id, tool.name, tool.kind or "office",
-                )
-            except OrphanToolError as exc:
-                raise AppError(400, "TOOL_UNBOUND", str(exc)) from None
+        # 允许未绑 Skill 时启用；对话只加载 Skill，未绑定 Tool 不会出现在对话候选里
         before = tool.enabled
         tool.enabled, tool.updated_by = enabled, ctx.user.username
-        # 绑定发生在停用期间时，启用后重算 Skill 校验，否则功能仍不可用
         if enabled:
             ctx.runtime.engine.catalog.revalidate_skills(ctx.db)
         ctx.audit("tool.enable" if enabled else "tool.disable", "tool", name, before={"enabled": before},
@@ -817,7 +1132,7 @@ def disable_tool(name: str, body: ReasonIn, ctx: AdminCtx = Depends(admin_write(
 
 @tools_router.post("/{name}/activate")
 def activate_tool_version(name: str, body: ActivateIn, ctx: AdminCtx = Depends(admin_write(TOOL))):
-    """激活指定版本：接受待激活的不兼容版本，或回退到历史版本"""
+    """回退到指定历史版本（保存时已立即生效，无待激活闸门）。"""
     engine = ctx.runtime.engine
     with ctx.db.begin():
         tool = _get_tool(ctx, name)
@@ -835,7 +1150,7 @@ def activate_tool_version(name: str, body: ActivateIn, ctx: AdminCtx = Depends(a
         if not is_activatable(schema):
             raise AppError(
                 400, "CONTRACT_NOT_ACTIVATABLE",
-                "契约检查未通过，不可激活该 Tool 版本（GET 只读，或 POST 且须含 invoke_service/method）",
+                "契约检查未通过，不可激活该 Tool 版本（须为 GET，或 POST：Export invoke / OA Web invoke / HTTP content_type）",
             )
         before = _version_no(ctx, tool.current_version_id)
         try:

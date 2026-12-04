@@ -1,7 +1,8 @@
 """员工对话身份（设计 §6.1）：OA assertion → launch_code → chat ticket。
 
 assertion 线格式：base64url(UTF-8 JSON，无填充) + "." + hex(HMAC-SHA256(secret, base64url 部分))
-payload：{oa, uid, display_name, exp, nonce, iss:"oa-host", aud:"oa-langgraph"}，exp 为 Unix 秒且 ≤ 60 秒后。
+payload：{oa, uid, display_name, department?, exp, nonce, iss:"oa-host", aud:"oa-langgraph"}，exp 为 Unix 秒且 ≤ 60 秒后。
+department 为 OA 宿主页 assertion 中的 UTF-8 部门名（可选）。
 office token 只存在服务端 KV；ticket 只存其 SHA-256 作为键。
 """
 
@@ -52,6 +53,7 @@ class ChatSession:
     token_expires_at: int
     created_at: int
     channel: str = "oa_web"
+    department: str = ""
     principal_id: str = ""
     credentials: dict = field(default_factory=dict)  # connector_id -> {authorization, expires_at}
 
@@ -145,10 +147,36 @@ def verify_assertion(assertion: str, secret: str | None, kv: KV, now: int | None
         raise AppError(401, "ASSERTION_INVALID", "assertion 有效期过长")
     if not kv.set_nx(_NONCE + nonce, "1", policy.max_assertion_ttl + 2 * policy.clock_skew):
         raise AppError(401, "ASSERTION_REPLAYED", "assertion 已使用")
-    return {"oa": oa, "uid": payload.get("uid"), "display_name": str(payload.get("display_name") or oa)}
+    dept = payload.get("department")
+    department = str(dept).strip() if dept is not None else ""
+    return {
+        "oa": oa,
+        "uid": payload.get("uid"),
+        "display_name": str(payload.get("display_name") or oa),
+        "department": department,
+    }
+
+
+def _enrich_identity_from_mint(identity: dict, result) -> dict:
+    """assertion 未带姓名或与 oa 相同时，用 mint 返回的 display_name 补全。"""
+    out = dict(identity)
+    oa = str(out.get("oa") or "").strip()
+    dn = str(out.get("display_name") or "").strip()
+    mint_dn = str(getattr(result, "display_name", "") or "").strip()
+    if mint_dn and mint_dn != oa and (not dn or dn == oa):
+        out["display_name"] = mint_dn
+    if out.get("uid") is None and getattr(result, "uid", None) is not None:
+        out["uid"] = result.uid
+    return out
 
 
 def _mint(client: OfficeApiClient, oa: str, gateway_secret: str | None) -> tuple[str, int]:
+    result = _mint_result(client, oa, gateway_secret)
+    return result.authorization, int(time.time()) + result.ttl_seconds
+
+
+def _mint_result(client: OfficeApiClient, oa: str, gateway_secret: str | None):
+    """调用 office mint；失败抛 AppError。"""
     try:
         result = client.mint(oa, gateway_secret)
     except OfficeApiError as exc:
@@ -156,15 +184,52 @@ def _mint(client: OfficeApiClient, oa: str, gateway_secret: str | None) -> tuple
         raise AppError(status, exc.code, exc.message) from exc
     if result.ttl_seconds <= 60:
         raise AppError(502, "MINT_FAILED", "签发的员工令牌有效期过短")
-    return result.authorization, int(time.time()) + result.ttl_seconds
+    return result
+
+
+def create_session_from_oa(
+    kv: KV,
+    oa: str,
+    client: OfficeApiClient,
+    gateway_secret: str | None,
+    policy: LaunchPolicy = DEFAULT_POLICY,
+    *,
+    channel: str = "oa_web",
+) -> tuple[str, ChatSession]:
+    """按 oa mint 后直接签发 chat ticket（开发登录等旁路；不经 launch_code）。"""
+    clean = (oa or "").strip()
+    if not clean:
+        raise AppError(422, "VALIDATION_ERROR", "缺少 oa")
+    result = _mint_result(client, clean, gateway_secret)
+    expires_at = int(time.time()) + result.ttl_seconds
+    session = ChatSession(
+        oa=result.oa,
+        uid=result.uid,
+        display_name=str(result.display_name or result.oa),
+        thread_id=new_thread_id(),
+        office_token=result.authorization,
+        token_expires_at=expires_at,
+        created_at=int(time.time()),
+        channel=channel,
+    )
+    ticket = secrets.token_urlsafe(32)
+    kv.set(_ticket_key(ticket), _session_payload(session), _ttl_for(session, policy))
+    return ticket, session
 
 
 def create_launch(kv: KV, identity: dict, client: OfficeApiClient, gateway_secret: str | None,
                   policy: LaunchPolicy = DEFAULT_POLICY) -> str:
-    token, expires_at = _mint(client, identity["oa"], gateway_secret)
+    result = _mint_result(client, identity["oa"], gateway_secret)
+    enriched = _enrich_identity_from_mint(identity, result)
+    expires_at = int(time.time()) + result.ttl_seconds
     code = secrets.token_urlsafe(24)
-    kv.set(_LAUNCH + code, json.dumps({**identity, "office_token": token, "token_expires_at": expires_at}),
-           policy.launch_ttl)
+    kv.set(
+        _LAUNCH + code,
+        json.dumps({**enriched, "office_token": result.authorization, "token_expires_at": expires_at}),
+        policy.launch_ttl,
+    )
+    identity.clear()
+    identity.update(enriched)
     return code
 
 
@@ -181,9 +246,16 @@ def redeem_launch(kv: KV, code: str, policy: LaunchPolicy = DEFAULT_POLICY) -> t
     if raw is None:
         raise AppError(401, "LAUNCH_CODE_INVALID", "启动码无效或已使用，请重新打开 OA 助手页")
     data = json.loads(raw)
-    session = ChatSession(oa=data["oa"], uid=data.get("uid"), display_name=data["display_name"],
-                          thread_id=new_thread_id(), office_token=data["office_token"],
-                          token_expires_at=int(data["token_expires_at"]), created_at=int(time.time()))
+    session = ChatSession(
+        oa=data["oa"],
+        uid=data.get("uid"),
+        display_name=data["display_name"],
+        thread_id=new_thread_id(),
+        office_token=data["office_token"],
+        token_expires_at=int(data["token_expires_at"]),
+        created_at=int(time.time()),
+        department=str(data.get("department") or ""),
+    )
     ticket = secrets.token_urlsafe(32)
     kv.set(_ticket_key(ticket), _session_payload(session), _ttl_for(session, policy))
     return ticket, session
