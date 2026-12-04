@@ -387,6 +387,9 @@ def _document_item(row: ExportFile) -> dict:
         "thread_id": row.thread_id,
         "created_at": _iso_utc(row.created_at),
         "ticket": row.ticket if row.origin == "export" else None,
+        "index_status": getattr(row, "index_status", None),
+        "row_count": getattr(row, "row_count", None),
+        "index_error": getattr(row, "index_error", None),
     }
 
 

@@ -75,10 +75,25 @@ class AppRuntime:
         self.engine = AgentEngine(self.settings, self.session, self.tenant_id, self._run_timeout,
                                   self._retention_days, self.setting)
         self.engine.start()
+        self._start_sheet_index_worker()
         from oa_agent.channels.wecom import WeComChannel  # 依赖 chat.service，延迟导入避免循环
 
         self.wecom = WeComChannel(self)
         self.wecom.start()
+
+    def _start_sheet_index_worker(self) -> None:
+        from oa_agent.chat.sheet_index_worker import SheetIndexWorker, bind_sheet_index_worker
+        from oa_agent.executor.builtin_runtime import build_export_store
+
+        worker = SheetIndexWorker(
+            data_dir=self.settings.data_dir,
+            session_factory=self._sessionmaker,
+            export_store_factory=lambda: build_export_store(self),
+            max_workers=2,
+        )
+        worker.start()
+        bind_sheet_index_worker(worker)
+        self.sheet_index_worker = worker
 
     def _ensure_migrated(self) -> None:
         """升级代码后直接启动 uvicorn（未走启动脚本）时补跑迁移；迁移只新增表/列。失败时 readyz 报告 migration_pending。"""
@@ -138,6 +153,14 @@ class AppRuntime:
                 mcp_client.close()
             except Exception:  # noqa: BLE001 — 关闭尽力而为
                 log.warning("关闭出站 MCP 会话池失败", exc_info=True)
+        worker = getattr(self, "sheet_index_worker", None)
+        if worker is not None:
+            try:
+                worker.stop()
+            except Exception:  # noqa: BLE001
+                log.warning("关闭表格索引 worker 失败", exc_info=True)
+            from oa_agent.chat.sheet_index_worker import bind_sheet_index_worker
+            bind_sheet_index_worker(None)
         if self.wecom is not None:
             self.wecom.stop()
         if self.engine is not None:

@@ -17,7 +17,6 @@ import secrets
 import shlex
 import shutil
 import subprocess
-import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,7 +43,7 @@ CALC_MAX_CHARS = 200
 CALC_MAX_POW_EXPONENT = 64
 CALC_MAX_ABS = 10 ** 100
 
-EXPORT_MAX_BYTES = 1024 * 1024
+EXPORT_MAX_BYTES = 20 * 1024 * 1024  # 配合大表导出；灌模型仍走 observation 预算
 EXPORT_FILENAME_MAX = 80
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MEMORY_LIST_LIMIT = 50
@@ -74,6 +73,19 @@ SKILL_EXEC_INTERPRETERS = {
     ".mjs": "node",
     ".cjs": "node",
 }
+SCRIPT_DEFAULT_TIMEOUT = 60
+SCRIPT_HARD_TIMEOUT = 180
+SCRIPT_DEFAULT_OUTPUT = 262144
+SCRIPT_DEFAULT_MAX_CODE = 65536
+SCRIPT_HARD_MAX_CODE = 262144
+SCRIPT_LANG_ALIASES = {
+    "python": "python",
+    "py": "python",
+    "node": "node",
+    "js": "node",
+    "javascript": "node",
+}
+SCRIPT_ENTRY_FILES = {"python": "main.py", "node": "main.js"}
 
 _BIN_OPS: dict[type, Callable[[Any, Any], Any]] = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -152,7 +164,8 @@ class BuiltinRuntime:
     """
 
     HIGH_RISK = frozenset({
-        "sys.http", "sys.web_search", "sys.fs_read", "sys.fs_write", "sys.cron", "sys.skill_exec",
+        "sys.http", "sys.web_search", "sys.fs_read", "sys.fs_write", "sys.cron",
+        "sys.skill_exec", "sys.script",
     })
 
     def __init__(self, *, tenant_id: str = "dscpa", session_factory: Callable[[], Any] | None = None,
@@ -167,12 +180,15 @@ class BuiltinRuntime:
         self.global_setting = global_setting
         self._export_store_factory = export_store
         self._handlers: dict[str, Callable[[ToolSpec, dict, Identity], dict]] = {
-            "sys.time": self._time, "sys.calc": self._calc, "sys.export": self._export, "sys.memory": self._memory,
+            "sys.time": self._time, "sys.calc": self._calc, "sys.export": self._export,
+            "sys.export_bundle": self._export_bundle, "sys.memory": self._memory,
             "sys.http": self._http, "sys.web_search": self._web_search, "sys.fs_read": self._fs_read,
             "sys.fs_write": self._fs_write, "sys.cron": self._cron,
+            "sys.sheet_profile": self._sheet_profile, "sys.sheet_query": self._sheet_query,
             "sys.skill": self._skill,
             "sys.skill_read": self._skill_read,
             "sys.skill_exec": self._skill_exec,
+            "sys.script": self._script,
             "sys.skill_create": self._skill_create,
             "sys.skill_update": self._skill_update,
         }
@@ -208,22 +224,48 @@ class BuiltinRuntime:
         return ExportStore(data_dir=self.data_dir, tenant_id=self.tenant_id)
 
     def _export(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.executor.export_formats import CONTENT_TYPES, encode_export, normalize_format, safe_filename
+
         content = args.get("content")
-        if not isinstance(content, str) or not content:
-            raise _invalid("缺少参数 content")
+        headers = args.get("headers") if isinstance(args.get("headers"), list) else None
+        rows = args.get("rows") if isinstance(args.get("rows"), list) else None
+        has_table = headers is not None or rows is not None
+        if not has_table and (not isinstance(content, str) or not content):
+            raise _invalid("缺少参数 content（或提供 headers+rows）")
         raw_fn = args.get("filename")
+        fmt = normalize_format(args.get("format"), str(raw_fn or ""))
         if raw_fn is None or (isinstance(raw_fn, str) and not str(raw_fn).strip()):
             from oa_agent.executor.xlsx_export import suggest_export_filename
-            filename = _safe_filename(suggest_export_filename(content))
+            stem = suggest_export_filename(content if isinstance(content, str) else "导出")
+            filename = safe_filename(stem, ext=fmt)
         else:
-            filename = _safe_filename(raw_fn)
-        if filename.lower().endswith(".xlsx"):
-            from oa_agent.executor.xlsx_export import content_to_xlsx
-            data = content_to_xlsx(content)
-        else:
-            data = content.encode("utf-8")
+            filename = safe_filename(raw_fn, ext=fmt)
+        data = encode_export(
+            fmt=fmt,
+            content=content if isinstance(content, str) else None,
+            headers=headers,
+            rows=rows,
+        )
+        return self._register_export_bytes(data, filename, CONTENT_TYPES.get(fmt, "application/octet-stream"), identity)
+
+    def _export_bundle(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.executor.export_formats import CONTENT_TYPES, encode_zip, safe_filename
+
+        files = args.get("files")
+        if not isinstance(files, list) or not files:
+            raise _invalid("缺少参数 files（文件列表）")
+        if len(files) > 20:
+            raise _invalid("一次最多打包 20 个文件；请拆分后重试")
+        data = encode_zip(files)
+        filename = safe_filename(args.get("filename") or "导出包", ext="zip")
+        return self._register_export_bytes(data, filename, CONTENT_TYPES["zip"], identity)
+
+    def _register_export_bytes(self, data: bytes, filename: str, content_type: str, identity: Identity) -> dict:
         if len(data) > EXPORT_MAX_BYTES:
-            raise _invalid(f"导出内容不能超过 {EXPORT_MAX_BYTES // 1024} KB")
+            raise _invalid(
+                f"导出内容不能超过 {EXPORT_MAX_BYTES // (1024 * 1024)} MB；"
+                "请缩小内容、筛选后再导出，或拆成多个文件 / 使用 export_bundle"
+            )
         store = self._export_store()
         if store is None or self.session_factory is None:
             raise _not_available()
@@ -242,15 +284,78 @@ class BuiltinRuntime:
                         run_id=_optional_text(getattr(identity, "run_id", None)),
                         filename=filename,
                         size_bytes=len(data),
-                        content_type=_export_content_type(filename),
+                        content_type=content_type or _export_content_type(filename),
                         storage=storage,
                         object_key=object_key,
+                        origin="export",
                     ))
         except Exception as exc:
             log.warning("export register failed: %s", type(exc).__name__)
             store.delete(storage, object_key)
             raise
         return {"ticket": ticket, "filename": filename, "size_bytes": len(data), "file_id": file_id}
+
+    def _owned_upload(self, file_id: str, identity: Identity) -> ExportFile:
+        if self.session_factory is None:
+            raise _not_available()
+        fid = str(file_id or "").strip()
+        if not fid:
+            raise _invalid("缺少参数 file_id")
+        with self.session_factory() as db:
+            row = db.execute(
+                sa.select(ExportFile).where(
+                    ExportFile.tenant_id == self.tenant_id,
+                    ExportFile.file_id == fid,
+                    ExportFile.oa == identity.oa,
+                    ExportFile.origin == "upload",
+                )
+            ).scalar_one_or_none()
+        if row is None:
+            raise ToolError("NOT_FOUND", "文件不存在", user_message="文件不存在")
+        return row
+
+    def _sheet_profile(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.chat.sheet_index import STATUS_READY, load_profile
+
+        if self.data_dir is None:
+            raise _not_available()
+        row = self._owned_upload(str(args.get("file_id") or ""), identity)
+        if (row.index_status or "") != STATUS_READY:
+            return {
+                "file_id": row.file_id,
+                "index_status": row.index_status or "pending",
+                "index_error": row.index_error,
+                "note": "索引未就绪：可稍后再查，或先用已有摘要/请员工说明筛选条件；不要只说处理不了。",
+            }
+        profile = load_profile(self.data_dir, self.tenant_id, row.file_id) or {}
+        return {
+            "file_id": row.file_id,
+            "filename": row.filename,
+            "index_status": STATUS_READY,
+            "row_count": row.row_count or profile.get("row_count"),
+            "sheets": profile.get("sheets") or [],
+            "note": "请用 sys.sheet_query 对 s_<sheet> 视图做只读 SQL；除高敏字段外数据原样可见。",
+        }
+
+    def _sheet_query(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.chat.sheet_index import STATUS_READY
+        from oa_agent.chat.sheet_query import run_query
+
+        if self.data_dir is None:
+            raise _not_available()
+        row = self._owned_upload(str(args.get("file_id") or ""), identity)
+        if (row.index_status or "") != STATUS_READY:
+            raise ToolError(
+                "SHEET_NOT_READY",
+                f"索引状态={row.index_status or 'pending'}",
+                user_message="表格仍在解析，请稍后再问或换条件继续",
+            )
+        return run_query(
+            data_dir=self.data_dir,
+            tenant_id=self.tenant_id,
+            file_id=row.file_id,
+            sql=str(args.get("sql") or ""),
+        )
 
     def take_export(self, ticket: str, oa: str) -> tuple[bytes, str] | None:
         """按表登记校验本人后读取对象。不删除行、不删除对象；他人或不存在返回 None。"""
@@ -621,7 +726,7 @@ class BuiltinRuntime:
             "text": f'<skill_resource skill="{skill_name}" path="{out["path"]}">\n{out["content"]}\n</skill_resource>',
         }
 
-    # ---- sys.skill_exec
+    # ---- sys.skill_exec / sys.script（共用沙箱解释器执行）
     def _skill_exec(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
         if self.data_dir is None or self.session_factory is None:
             raise _not_available()
@@ -670,12 +775,7 @@ class BuiltinRuntime:
                 "若只需提取上传文件正文，请直接根据附件内容回答，无需调用脚本。",
             )
 
-        run_id = secrets.token_hex(8)
-        work = (
-            self.data_dir / "sandbox" / _safe_segment(self.tenant_id) / _safe_segment(identity.oa)
-            / "runs" / run_id
-        ).resolve()
-        work.mkdir(parents=True, exist_ok=True)
+        run_id, work = self._new_run_dir(identity)
         skill_copy = work / "skill"
         if skill_copy.exists():
             shutil.rmtree(skill_copy)
@@ -684,13 +784,6 @@ class BuiltinRuntime:
         if not str(script_in_run).startswith(str(skill_copy.resolve())):
             raise ToolError("PATH_NOT_ALLOWED", "脚本路径越界", user_message="该路径不被允许")
 
-        argv_raw = args.get("argv")
-        argv: list[str] = []
-        if isinstance(argv_raw, list):
-            argv = [str(a) for a in argv_raw][:40]
-        elif isinstance(argv_raw, str) and argv_raw.strip():
-            argv = shlex.split(argv_raw.strip())[:40]
-        stdin_text = args.get("stdin") if isinstance(args.get("stdin"), str) else None
         timeout = _bounded_int(
             spec.sandbox_policy.get("skill_exec_timeout_seconds"),
             SKILL_EXEC_DEFAULT_TIMEOUT, 1, SKILL_EXEC_HARD_TIMEOUT,
@@ -699,28 +792,130 @@ class BuiltinRuntime:
             spec.sandbox_policy.get("skill_exec_max_output_bytes"),
             SKILL_EXEC_DEFAULT_OUTPUT, 1024, HTTP_HARD_MAX_BYTES,
         )
-        exe = sys.executable if interpreter == "python" else shutil.which("node")
+        result = self._run_sandboxed(
+            interpreter=interpreter,
+            script_path=script_in_run,
+            work=work,
+            run_id=run_id,
+            oa=identity.oa,
+            argv=_parse_argv(args.get("argv")),
+            stdin_text=args.get("stdin") if isinstance(args.get("stdin"), str) else None,
+            timeout=timeout,
+            out_limit=out_limit,
+            extra_env={"SKILL_ROOT": str(skill_copy), "PYTHONPATH": str(skill_copy)},
+            artifact_skip_prefixes=("skill/",),
+            timeout_user_message="Skill 脚本执行超时",
+            start_user_message="Skill 脚本无法执行",
+        )
+        try:
+            with self.session_factory() as db, db.begin():
+                bump_invoke(db, pack_id)
+        except Exception:  # noqa: BLE001
+            log.exception("skill_exec 调用计数失败 pack_id=%s", pack_id)
+        return {"skill": skill_name, "script": script, **result}
+
+    def _script(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        """模型当场编写的 Python / Node 脚本，写入员工沙箱 run 目录后执行。"""
+        if self.data_dir is None:
+            raise _not_available()
+        language = SCRIPT_LANG_ALIASES.get(str(args.get("language") or "").strip().lower())
+        allowed = spec.sandbox_policy.get("script_interpreters") or ["python", "node"]
+        if language is None or language not in allowed:
+            raise _invalid("language 须为 python 或 node")
+        code = args.get("code")
+        if not isinstance(code, str) or not code.strip():
+            raise _invalid("缺少参数 code")
+        max_code = _bounded_int(
+            spec.sandbox_policy.get("script_max_code_bytes"),
+            SCRIPT_DEFAULT_MAX_CODE, 256, SCRIPT_HARD_MAX_CODE,
+        )
+        code_bytes = code.encode("utf-8")
+        if len(code_bytes) > max_code:
+            raise _invalid(f"源码不能超过 {max_code} 字节")
+
+        run_id, work = self._new_run_dir(identity)
+        entry = SCRIPT_ENTRY_FILES[language]
+        script_path = (work / entry).resolve()
+        if not str(script_path).startswith(str(work)):
+            raise ToolError("PATH_NOT_ALLOWED", "脚本路径越界", user_message="该路径不被允许")
+        script_path.write_bytes(code_bytes)
+
+        timeout = _bounded_int(
+            spec.sandbox_policy.get("script_timeout_seconds"),
+            SCRIPT_DEFAULT_TIMEOUT, 1, SCRIPT_HARD_TIMEOUT,
+        )
+        out_limit = _bounded_int(
+            spec.sandbox_policy.get("script_max_output_bytes"),
+            SCRIPT_DEFAULT_OUTPUT, 1024, HTTP_HARD_MAX_BYTES,
+        )
+        result = self._run_sandboxed(
+            interpreter=language,
+            script_path=script_path,
+            work=work,
+            run_id=run_id,
+            oa=identity.oa,
+            argv=_parse_argv(args.get("argv")),
+            stdin_text=args.get("stdin") if isinstance(args.get("stdin"), str) else None,
+            timeout=timeout,
+            out_limit=out_limit,
+            extra_env={},
+            artifact_skip_prefixes=(entry,),
+            timeout_user_message="脚本执行超时",
+            start_user_message="脚本无法执行",
+        )
+        return {"language": language, "entry": entry, **result}
+
+    def _new_run_dir(self, identity: Identity) -> tuple[str, Path]:
+        if self.data_dir is None:
+            raise _not_available()
+        run_id = secrets.token_hex(8)
+        work = (
+            self.data_dir / "sandbox" / _safe_segment(self.tenant_id) / _safe_segment(identity.oa)
+            / "runs" / run_id
+        ).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        return run_id, work
+
+    def _run_sandboxed(
+        self,
+        *,
+        interpreter: str,
+        script_path: Path,
+        work: Path,
+        run_id: str,
+        oa: str,
+        argv: list[str],
+        stdin_text: str | None,
+        timeout: int,
+        out_limit: int,
+        extra_env: dict[str, str],
+        artifact_skip_prefixes: tuple[str, ...],
+        timeout_user_message: str,
+        start_user_message: str,
+    ) -> dict:
+        from oa_agent.bootstrap.runtime_check import resolve_interpreter
+
+        exe = resolve_interpreter(interpreter)
         if not exe:
-            raise ToolError("TOOL_NOT_AVAILABLE", f"未找到解释器 {interpreter}", user_message="执行环境未就绪")
-        cmd = [exe, str(script_in_run), *argv]
+            raise ToolError(
+                "TOOL_NOT_AVAILABLE",
+                f"未找到解释器 {interpreter}",
+                user_message="执行环境未就绪（请安装 Python / Node.js 后重启服务）",
+            )
         env = {
-            "PATH": "",
+            "PATH": str(Path(exe).parent),
             "LANG": "C.UTF-8",
             "HOME": str(work),
             "TMPDIR": str(work),
-            "SKILL_ROOT": str(skill_copy),
             "WORKDIR": str(work),
             "PYTHONNOUSERSITE": "1",
+            **extra_env,
         }
-        if interpreter == "python":
-            env["PATH"] = str(Path(sys.executable).parent)
-            env["PYTHONPATH"] = str(skill_copy)
-        else:
-            node_dir = str(Path(exe).parent)
-            env["PATH"] = node_dir
+        if interpreter == "python" and "PYTHONPATH" not in env:
+            env["PYTHONPATH"] = str(work)
         try:
             completed = subprocess.run(
-                cmd,
+                [exe, str(script_path), *argv],
                 cwd=str(work),
                 input=stdin_text,
                 capture_output=True,
@@ -730,9 +925,11 @@ class BuiltinRuntime:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ToolError("TIMEOUT", f"脚本超时（>{timeout}s）", user_message="Skill 脚本执行超时") from exc
+            raise ToolError("TIMEOUT", f"脚本超时（>{timeout}s）", user_message=timeout_user_message) from exc
         except OSError as exc:
-            raise ToolError("TOOL_NOT_AVAILABLE", f"无法启动脚本：{exc}", user_message="Skill 脚本无法执行") from exc
+            raise ToolError(
+                "TOOL_NOT_AVAILABLE", f"无法启动脚本：{exc}", user_message=start_user_message,
+            ) from exc
 
         def _clip(text: str) -> tuple[str, bool]:
             raw = (text or "").encode("utf-8", errors="replace")
@@ -747,23 +944,16 @@ class BuiltinRuntime:
             if not path.is_file():
                 continue
             rel = path.relative_to(work).as_posix()
-            if rel.startswith("skill/"):
+            if any(rel == p or rel.startswith(p if p.endswith("/") else p + "/") for p in artifact_skip_prefixes):
                 continue
             artifacts.append(rel)
-        try:
-            with self.session_factory() as db, db.begin():
-                bump_invoke(db, pack_id)
-        except Exception:  # noqa: BLE001
-            log.exception("skill_exec 调用计数失败 pack_id=%s", pack_id)
         return {
-            "skill": skill_name,
-            "script": script,
             "exit_code": completed.returncode,
             "stdout": stdout,
             "stderr": stderr,
             "stdout_truncated": out_trunc,
             "stderr_truncated": err_trunc,
-            "workdir": f"sandbox/{_safe_segment(self.tenant_id)}/{_safe_segment(identity.oa)}/runs/{run_id}",
+            "workdir": f"sandbox/{_safe_segment(self.tenant_id)}/{_safe_segment(oa)}/runs/{run_id}",
             "artifacts": artifacts[:50],
             "ok": completed.returncode == 0,
         }
@@ -820,6 +1010,14 @@ class BuiltinRuntime:
             return db.scalar(sa.select(WorkflowVersion.id).where(
                 WorkflowVersion.tenant_id == self.tenant_id, WorkflowVersion.workflow_id == workflow,
                 WorkflowVersion.status == "published").limit(1)) is not None
+
+
+def _parse_argv(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [str(a) for a in value][:40]
+    if isinstance(value, str) and value.strip():
+        return shlex.split(value.strip())[:40]
+    return []
 
 
 def _str_list(value: object) -> list[str]:
@@ -957,14 +1155,17 @@ def _optional_text(value: object) -> str | None:
 
 
 def _export_content_type(filename: str) -> str:
+    from oa_agent.executor.export_formats import CONTENT_TYPES, normalize_format
+
+    fmt = normalize_format("", filename)
+    if fmt in CONTENT_TYPES:
+        return CONTENT_TYPES[fmt]
     lower = filename.lower()
+    if lower.endswith(".zip"):
+        return CONTENT_TYPES["zip"]
     if lower.endswith(".xlsx"):
         return XLSX_CONTENT_TYPE
-    if lower.endswith(".csv"):
-        return "text/csv"
-    if lower.endswith(".json"):
-        return "application/json"
-    return "text/plain"
+    return "application/octet-stream"
 
 
 def _oss_text(value: object) -> str:

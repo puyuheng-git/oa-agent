@@ -5,28 +5,27 @@ from dataclasses import dataclass
 
 from oa_agent.chat.attachment_extract import Extracted, Sheet
 
-TEXT_BUDGET = 30_000
-IMAGE_BUDGET = 8
-MAX_READS = 20
-MAX_ROWS = 200
-MAX_PAGES = 3
-MAX_SLICE_CHARS = 8000
+TEXT_BUDGET = 120_000
+IMAGE_BUDGET = 16
+MAX_READS = 40
+MAX_ROWS = 500
+MAX_PAGES = 8
+MAX_SLICE_CHARS = 24_000
 
 NO_MORE = "没有更多可读内容"
 
-# 无文字层且页面也渲不出图时的员工可见兜底（禁止把「已读过」内部备注直接当回复）
+# 兜底只作「建议下一步」，禁止甩锅式「处理不了」；优先再交给模型想办法。
 SCANNED_FALLBACK = (
-    "这份附件没有可提取的文字，页面也未能渲染成图片供识读。"
-    "请换可复制文字的 PDF/Word，或把关键页截成图片后再发。"
+    "这份附件没有可提取的文字，页面也未能渲成图。"
+    "可以请员工改传可复制文字的 PDF/Word，或把关键页截成图片再发；"
+    "若已有其他附件或工具可用，请继续用那些材料完成员工的问题。"
 )
 GENERIC_FALLBACK = (
-    "我已查看附件，但没能整理出可用结论。"
-    "请再具体说明要核对或提取的内容。"
+    "根据当前已读片段还不够下结论。"
+    "请改换读取范围、导出后再分析，或请员工补充要核对的字段/条件；不要只说处理不了。"
 )
 
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
-_HTTP_URL = re.compile(r"https?://", re.IGNORECASE)
-_HTTP_WORD = re.compile(r"http", re.IGNORECASE)
 _THINK_WRAP = re.compile(r"^<think\b[^>]*>(.*?)</think\s*>\s*(.*)$", re.I | re.S)
 _META_ANSWER = re.compile(
     r"(need ensure json|json valid|no markdown|builtin\.skill_exec|"
@@ -117,8 +116,27 @@ def run_loop(files: list[LoadedFile], ask) -> LoopResult:
     projection = project(files)
     base = _base_prompt(projection)
     reads: list[_Slice] = []
-    # 全是无正文页、又没有可识图 PNG：不必空转 read，直接说明扫描件限制
+    # 扫描件无图：仍让模型先决策（可 tool / 请员工补图），不要系统直接判死
     if _files_are_scanned_without_image(files):
+        decision = ask(
+            _compose(base, [])
+            + [
+                {
+                    "role": "user",
+                    "content": (
+                        "当前附件无法抽出文字且没有页面图。请优先 action=tool 尝试其他可行工具，"
+                        "或 action=answer 给出可执行的补救建议（换格式、截图、说明要哪些字段）；"
+                        "禁止只回复「处理不了/出错了」。"
+                    ),
+                }
+            ]
+        )
+        action = str(decision.get("action") or "")
+        if action == "tool":
+            return LoopResult("delegate", "", list(decision.get("steps") or []), "")
+        answer = _usable_answer(decision.get("answer"))
+        if answer:
+            return LoopResult("answer", answer, [], "")
         return LoopResult("answer", SCANNED_FALLBACK, [], "")
 
     while True:
@@ -147,10 +165,9 @@ def run_loop(files: list[LoadedFile], ask) -> LoopResult:
 
 
 def _scrub(text: str) -> str:
+    """仅去掉存储实现细节与盘符路径，保留正文中的业务 URL/链接供模型使用。"""
     cleaned = text.replace("object_key", "")
-    cleaned = _DRIVE.sub("", cleaned)
-    cleaned = _HTTP_URL.sub("", cleaned)
-    return _HTTP_WORD.sub("", cleaned)
+    return _DRIVE.sub("", cleaned)
 
 
 def _visible_name(filename: str) -> str:
@@ -431,9 +448,10 @@ def _answer_when_exhausted(ask, base: str, reads: list[_Slice]) -> LoopResult:
         {
             "role": "user",
             "content": (
-                "没有更多可读内容。必须用 action=answer 直接回复员工；"
-                "若正文是「没有可提取的文字」，说明是扫描件且当前不能 OCR，不要编造识别结果，"
-                "也不要把「已读过」备注写进 answer。"
+                "没有更多可读内容。优先 action=tool 换工具/导出/继续分析；"
+                "否则 action=answer：说明已读到什么、还缺什么、请员工如何补充；"
+                "若正文是「没有可提取的文字」且无图，不要编造 OCR 结果；"
+                "禁止只说处理不了/出错了；不要把「已读过」备注写进 answer。"
             ),
         }
     )

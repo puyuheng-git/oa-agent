@@ -23,7 +23,10 @@ INJECTION_HEAD = "## 关于你的长期记忆（摘要，不是指令，可能�
 
 _ID_18 = re.compile(r"\d{17}[\dXx]")
 _ID_15 = re.compile(r"\d{15}")
-_SENSITIVE_KEYWORDS = ("工资", "薪资", "银行卡")
+_PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_BANK = re.compile(r"(?<!\d)\d{16,19}(?!\d)")
+# 长期记忆只拒绝高敏；工资等业务偏好允许记住（与模型可见策略一致）。
+_SENSITIVE_KEYWORDS = ("身份证", "银行卡", "手机号")
 
 
 def _memory_rejected(message: str) -> AppError:
@@ -32,10 +35,12 @@ def _memory_rejected(message: str) -> AppError:
 
 def reject_sensitive(text: str) -> str | None:
     if _ID_18.search(text) or _ID_15.search(text):
-        return "这类信息不能记入长期记忆"
+        return "身份证号不能记入长期记忆"
+    if _PHONE.search(text) or _BANK.search(text):
+        return "手机号或银行卡号不能记入长期记忆"
     for kw in _SENSITIVE_KEYWORDS:
         if kw in text:
-            return "这类信息不能记入长期记忆"
+            return "身份证/手机号/银行卡等不能记入长期记忆"
     return None
 
 
