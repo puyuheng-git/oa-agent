@@ -226,16 +226,6 @@ def _mount_frontend(
     def root():
         return RedirectResponse("/setup/" if rt.mode == SETUP else "/admin/")
 
-    @app.get("/embed.js", include_in_schema=False)
-    def embed_js():
-        script = dist / "embed.js"
-        if not script.exists():
-            return JSONResponse(error_body("FRONTEND_NOT_BUILT", "前端未构建：cd frontend && npm run build"),
-                                status_code=404)
-        # 显式 charset：OA 页面是 GBK，脚本里的中文必须按 UTF-8 解码
-        return FileResponse(script, media_type="application/javascript; charset=utf-8",
-                            headers={"Cache-Control": "no-cache"})
-
     def spa_handlers(entry: str):
         index = dist / entry / "index.html"
 
