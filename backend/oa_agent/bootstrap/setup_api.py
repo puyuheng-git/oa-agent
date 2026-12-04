@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from oa_agent.auth.rbac import request_meta
 from oa_agent.bootstrap import installer
 from oa_agent.bootstrap.files import DbParams, delete_setup_token, read_setup_token, write_bootstrap
+from oa_agent.bootstrap.runtime_check import check_interpreters
 from oa_agent.errors import AppError
 from oa_agent.runtime_state import SETUP, get_runtime
 
@@ -72,7 +73,14 @@ def status(request: Request):
 @router.post("/verify-token")
 def verify_token(body: TokenIn, request: Request):
     _check_token(request, body.token)
-    return {"ok": True}
+    return {"ok": True, "runtime": check_interpreters()}
+
+
+@router.post("/check-runtime")
+def check_runtime(body: TokenIn, request: Request):
+    """探测 Python / Node（脚本沙箱依赖）；仅告警，不阻断安装。"""
+    _check_token(request, body.token)
+    return check_interpreters()
 
 
 @router.post("/test-db")

@@ -81,7 +81,7 @@ FIELDS = (
              "带给模型的员工侧历史超过该字数时截断，防止一条长输入占满上下文"},
     {"key": "model_result_max_rows", "group": MEMORY, "label": "回灌模型的列表最多行数", "kind": "int",
      "min": 1, "max": 200, "unit": "",
-     "help": "列表/表格查询结果写入对话历史时，最多带给模型的行数（已脱敏）。"
+     "help": "列表/表格查询结果写入对话历史时，最多带给模型的行数（仅高敏脱敏）。"
              "超出部分只保留在员工可见回复中，模型看不到。行数越多追问越准，Token 也越多"},
     {"key": "model_history_detail_chars", "group": MEMORY, "label": "助手历史明细最大字数", "kind": "int",
      "min": 500, "max": 20000, "unit": "",

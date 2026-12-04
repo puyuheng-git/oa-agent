@@ -1,4 +1,8 @@
-"""构建给模型看的工具结果：脱敏、限行，再压成 JSON 字符串。"""
+"""构建给模型看的工具结果：仅挡高敏 PII/密钥，再压成 JSON 字符串。
+
+原则：除身份证号、手机号、银行卡号与口令/密钥外，业务数据应对模型可见；
+系统配合模型推理，不为「工资/金额」等业务字段整列抹掉。
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ from oa_agent.security.prompt_guard import unwrap_untrusted, wrap_untrusted
 _REDACTED = "[已脱敏]"
 _TRUNCATED = "…[截断]"
 
-# 字段名小写后的子串；命中整段值换成「已脱敏」，不靠值的形态。
+# 字段名小写后的子串；命中整段值换成「已脱敏」。不含工资/金额等业务字段。
 _SENSITIVE_NAME_PARTS = (
     "id_card",
     "idcard",
@@ -22,7 +26,6 @@ _SENSITIVE_NAME_PARTS = (
     "bankcard",
     "bank_account",
     "银行卡",
-    "卡号",
     "password",
     "passwd",
     "pwd",
@@ -30,28 +33,25 @@ _SENSITIVE_NAME_PARTS = (
     "token",
     "mobile",
     "phone",
+    "手机号",
     "手机",
-    "salary",
-    "wage",
-    "工资",
-    "薪资",
 )
 
 
 def is_sensitive_field_name(name: str) -> bool:
-    """字段名是否属于全局敏感黑名单（大小写不敏感，子串匹配）。"""
+    """字段名是否属于高敏黑名单（大小写不敏感，子串匹配）。"""
     lowered = str(name or "").lower()
     for part in _SENSITIVE_NAME_PARTS:
         if part in lowered:
             return True
-    # 「银行账号」「卡账号」这类没有标准词根、但两段同时出现的名字。
+    # 「银行账号」「卡账号」：两段同时出现才挡，避免误伤「账号」业务列。
     if "账号" in lowered and ("银行" in lowered or "卡" in lowered):
         return True
     return False
 
 
 def scrub_value(field: str, value: Any) -> Any:
-    """敏感字段名整值替换；普通字符串只扫身份证/银行卡/手机号等值形态。"""
+    """高敏字段名整值替换；普通字符串只扫身份证/银行卡/手机号值形态。"""
     if is_sensitive_field_name(field):
         return _REDACTED
     if isinstance(value, str):
@@ -74,8 +74,8 @@ def build_model_payload(
     kind: str,
     data: dict,
     columns: list[str] | None = None,
-    max_rows: int = 20,
-    max_chars: int = 6000,
+    max_rows: int = 100,
+    max_chars: int = 24000,
 ) -> str:
     """把工具结果收成模型可读的 JSON。超长时先缩短正文或行数，结果仍是合法 JSON。"""
     payload_data = data if isinstance(data, dict) else {}
@@ -138,9 +138,9 @@ def _record_payload(tool: str, data: dict, columns: list[str] | None) -> dict:
     }
 
 
-_TEXT_NOTE = "正文已脱敏；完整内容已展示给员工。"
-_TEXT_NOTE_CLIP = "正文已脱敏，超出字数已截断；完整内容已展示给员工。"
-_CHAR_CLIP_NOTE = "超出字数已截断。"
+_TEXT_NOTE = "正文已对身份证/手机号/银行卡等高敏做脱敏；其余业务字段原样可见。"
+_TEXT_NOTE_CLIP = "正文已对高敏做脱敏，超出字数已截断；可用工具继续分段读取或导出。"
+_CHAR_CLIP_NOTE = "超出字数已截断；请改用分段读取、筛选查询或导出完整文件，不要对员工说「处理不了」。"
 
 
 def _text_payload(tool: str, data: dict, max_chars: int | None) -> dict:
@@ -283,10 +283,13 @@ def _as_total(raw: Any, fallback: int) -> int:
 
 def _row_note(total: int, shown: int, record: bool = False) -> str:
     if record:
-        return "单条记录已脱敏；完整内容已展示给员工。"
+        return "单条记录已对高敏字段脱敏；其余字段原样可见。"
     if shown < total:
-        return f"共 {total} 条，仅展示前 {shown} 条供推理；完整表已展示给员工。敏感字段已脱敏。"
-    return f"共 {total} 条，展示 {shown} 条供推理；完整结果已展示给员工。敏感字段已脱敏。"
+        return (
+            f"共 {total} 条，本轮仅展示前 {shown} 条。"
+            "请用筛选/分页/聚合工具继续取数或导出，不要对员工说处理不了；仅身份证/手机号/银行卡等高敏已脱敏。"
+        )
+    return f"共 {total} 条，展示 {shown} 条。仅身份证/手机号/银行卡等高敏已脱敏，其余业务数据可见。"
 
 
 def _pack_rows(body: dict, items: list, note: str) -> dict:

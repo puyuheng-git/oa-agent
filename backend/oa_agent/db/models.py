@@ -730,4 +730,10 @@ class ExportFile(Base):
     sha256: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
     media_kind: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)
     in_message: Mapped[bool] = mapped_column(sa.Boolean, default=True, server_default=sa.true())
+    # 表格异步索引：pending|running|ready|failed|skipped；非表格可空
+    index_status: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)
+    index_error: Mapped[str | None] = mapped_column(sa.String(512), nullable=True)
+    row_count: Mapped[int | None] = mapped_column(sa.BigInteger, nullable=True)
+    sheet_names_json: Mapped[Any] = mapped_column(sa.JSON, nullable=True)
+    dataset_path: Mapped[str | None] = mapped_column(sa.String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)

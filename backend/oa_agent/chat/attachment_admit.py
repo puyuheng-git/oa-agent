@@ -7,13 +7,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 MAX_FILES = 5
-MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_ZIP_ENTRIES = 2000
 MAX_ZIP_UNCOMPRESSED = 50 * 1024 * 1024
 
 MSG_TYPE = '只能上传 Excel、Word、PDF、Markdown、TXT、CSV，以及 png、jpeg、webp、gif 图片'
 MSG_TOO_MANY = '一次最多 5 个文件'
-MSG_TOO_LARGE = '单个文件不能超过 20MB'
+MSG_TOO_LARGE = '单个文件不能超过 50MB'
 MSG_EMPTY = '文件是空的'
 
 MediaKind = Literal["image", "document"]

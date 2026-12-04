@@ -4,12 +4,30 @@ import { ElMessage } from 'element-plus'
 import { errorMessage, http } from '@/shared/http'
 import TestResult from '@/shared/TestResult.vue'
 
+type InterpreterProbe = {
+  ok: boolean
+  name: string
+  path?: string | null
+  version?: string | null
+  error?: string | null
+}
+
+type RuntimeCheck = {
+  ok: boolean
+  ready: boolean
+  python: InterpreterProbe
+  node: InterpreterProbe
+  warnings: string[]
+  hint?: string
+}
+
 const step = ref(0)
 const busy = ref(false)
 const token = ref('')
 const db = reactive({ host: '127.0.0.1', port: 3306, user: 'root', password: '', database: 'agent_ops' })
 const admin = reactive({ username: 'admin', display_name: '超级管理员', password: '', confirm: '' })
 const dbResult = ref<Record<string, any> | null>(null)
+const runtime = ref<RuntimeCheck | null>(null)
 
 async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
   busy.value = true
@@ -23,8 +41,19 @@ async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
 }
 
 async function verifyToken() {
-  const ok = await run(() => http.post('/v1/setup/verify-token', { token: token.value }))
-  if (ok) step.value = 1
+  const res = await run(() =>
+    http.post<{ ok: boolean; runtime?: RuntimeCheck }>('/v1/setup/verify-token', { token: token.value }),
+  )
+  if (!res) return
+  runtime.value = res.runtime ?? null
+  if (!runtime.value) await refreshRuntime()
+  step.value = 1
+}
+
+async function refreshRuntime() {
+  runtime.value = (await run(() =>
+    http.post<RuntimeCheck>('/v1/setup/check-runtime', { token: token.value }),
+  )) ?? runtime.value
 }
 
 async function testDb() {
@@ -39,6 +68,12 @@ async function install() {
   const { confirm: _c, ...adminBody } = admin
   const ok = await run(() => http.post('/v1/setup/install', { token: token.value, db, admin: adminBody }))
   if (ok) step.value = 3
+}
+
+function probeLabel(p: InterpreterProbe | undefined, title: string) {
+  if (!p) return `${title}：未检测`
+  if (p.ok) return `${title}：${p.version || '已安装'}${p.path ? `（${p.path}）` : ''}`
+  return `${title}：未就绪${p.error ? ` — ${p.error}` : ''}`
 }
 </script>
 
@@ -65,6 +100,39 @@ async function install() {
       <el-form v-else-if="step === 1" label-width="110px">
         <el-alert type="info" :closable="false" style="margin-bottom: 16px"
           title="运营库 agent_ops（独立 MySQL 库）。库不存在时安装过程会自动创建（需账号有建库权限）。" />
+
+        <div class="runtime-box">
+          <div class="runtime-head">
+            <b>脚本运行时（Python / Node）</b>
+            <el-button link type="primary" :loading="busy" @click="refreshRuntime">重新检测</el-button>
+          </div>
+          <el-alert
+            :type="runtime?.ready ? 'success' : 'warning'"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 8px"
+            :title="runtime?.ready
+              ? '已检测到 Python 与 Node.js，沙箱脚本工具可用。'
+              : '缺少解释器时仍可继续安装；builtin.script / skill_exec 对应语言将不可用。'"
+          />
+          <ul class="runtime-list">
+            <li :class="runtime?.python?.ok ? 'ok' : 'warn'">{{ probeLabel(runtime?.python, 'Python') }}</li>
+            <li :class="runtime?.node?.ok ? 'ok' : 'warn'">{{ probeLabel(runtime?.node, 'Node.js') }}</li>
+          </ul>
+          <el-alert
+            v-for="(w, i) in (runtime?.warnings || [])"
+            :key="i"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-top: 8px"
+            :title="w"
+          />
+          <el-text v-if="runtime?.hint" type="info" size="small" style="display: block; margin-top: 8px">
+            {{ runtime.hint }}
+          </el-text>
+        </div>
+
         <el-form-item label="主机"><el-input v-model="db.host" /></el-form-item>
         <el-form-item label="端口"><el-input-number v-model="db.port" :min="1" :max="65535" /></el-form-item>
         <el-form-item label="用户名"><el-input v-model="db.user" /></el-form-item>
@@ -119,5 +187,30 @@ body {
 }
 .card {
   width: 640px;
+}
+.runtime-box {
+  margin-bottom: 20px;
+  padding: 12px 14px;
+  background: #fafbfc;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+}
+.runtime-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.runtime-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.runtime-list .ok {
+  color: #067647;
+}
+.runtime-list .warn {
+  color: #b54708;
 }
 </style>

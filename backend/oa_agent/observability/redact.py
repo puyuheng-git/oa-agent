@@ -23,15 +23,19 @@ _SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "sk-***"),
 ]
 
+# 模型可见路径只挡高敏形态；发票号等业务标识不在此列（日志仍可走 redact=密钥+PII）。
 _PII_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"), "[身份证]"),
     (re.compile(r"(?<!\d)\d{16,19}(?!\d)"), "[银行卡]"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[手机号]"),
+]
+
+_LOG_EXTRA_PII: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)(发票号(?:码)?\s*[:：]?\s*)\w+"), r"\1***"),
 ]
 
 
-_RULES = _SECRET_RULES + _PII_RULES
+_RULES = _SECRET_RULES + _PII_RULES + _LOG_EXTRA_PII
 
 
 def _apply(text: str | None, rules: list[tuple[re.Pattern[str], str]], limit: int | None) -> str:

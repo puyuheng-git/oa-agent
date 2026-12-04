@@ -52,6 +52,10 @@ def save_uploads(
                 filename = (item.filename or "")[:_FILENAME_MAX]
                 ticket = _new_ticket(db, seen_tickets)
                 file_id = new_upload_file_id()
+                from oa_agent.chat.sheet_index import is_indexable_filename
+                from oa_agent.chat.sheet_index import STATUS_PENDING, STATUS_SKIPPED
+
+                index_status = STATUS_PENDING if is_indexable_filename(filename) else STATUS_SKIPPED
                 db.add(ExportFile(
                     file_id=file_id,
                     tenant_id=tenant_id,
@@ -67,15 +71,24 @@ def save_uploads(
                     sha256=digest,
                     media_kind=item.media_kind,
                     in_message=False,
+                    index_status=index_status,
                 ))
                 saved.append({
                     "file_id": file_id,
                     "filename": filename,
                     "size_bytes": len(item.data),
                     "media_kind": item.media_kind,
+                    "index_status": index_status,
                 })
     except ToolError as exc:
         raise AppError(500, exc.code, exc.user_message or exc.message or MSG_SAVE_FAILED) from exc
+    from oa_agent.chat.sheet_index_worker import get_sheet_index_worker
+
+    worker = get_sheet_index_worker()
+    if worker is not None:
+        for item in saved:
+            if item.get("index_status") == "pending":
+                worker.enqueue(tenant_id=tenant_id, file_id=item["file_id"])
     return saved
 
 

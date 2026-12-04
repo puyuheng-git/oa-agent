@@ -56,9 +56,10 @@ HOST=0.0.0.0 PORT=8765 scripts/start.sh --build
 **首次安装：**
 
 1. 打开 `http://127.0.0.1:8765/setup/`，安装令牌在 `data/setup.token`。
-2. 填写 MySQL、创建超级管理员；向导写完 `bootstrap.json` 后自动退出安装模式。
-3. **立即备份** `data/master.key`（丢失后密文密钥无法解密）。
-4. 登录 `http://127.0.0.1:8765/admin/`，依次配置 Redis、LLM、OA/上游对接、Tool/Skill、账号权限。
+2. 向导会检测本机 **Python / Node.js**（脚本沙箱 `builtin.script` / `builtin.skill_exec` 依赖）；缺失仅警告，不阻断安装。
+3. 填写 MySQL、创建超级管理员；向导写完 `bootstrap.json` 后自动退出安装模式。
+4. **立即备份** `data/master.key`（丢失后密文密钥无法解密）。
+5. 登录 `http://127.0.0.1:8765/admin/`，依次配置 Redis、LLM、OA/上游对接、Tool/Skill、账号权限。
 
 纯 HTTP 内网调试可设 `export OA_AGENT_COOKIE_SECURE=false`（生产勿用）。
 

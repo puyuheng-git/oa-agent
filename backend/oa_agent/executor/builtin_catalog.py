@@ -56,13 +56,28 @@ BUILTIN_CATALOG: list[BuiltinDef] = [
     ),
     BuiltinDef(
         "sys.export", "导出文件并返回下载票据", "medium", True, True,
-        how="把文本写入本机或 OSS（按系统设置），登记下载票据，链接长期有效（须本人登录）；不直连 OA 业务库。",
-        constraints=("内容体积有上限", "未指定文件名时按导出内容命名", "文件名经清洗，禁止路径穿越"),
+        how="把文本或表格写入本机或 OSS，支持 xlsx/csv/html/md/json/txt；登记下载票据。",
+        constraints=("内容体积有上限", "可用 format 或文件名扩展名选格式", "文件名经清洗，禁止路径穿越"),
+    ),
+    BuiltinDef(
+        "sys.export_bundle", "打包多个文件为 zip", "medium", True, True,
+        how="将多个内容编码后打成 zip，登记一条下载票据。",
+        constraints=("最多 20 个文件", "单包体积有上限", "子文件格式同 export"),
+    ),
+    BuiltinDef(
+        "sys.sheet_profile", "查看已索引表格的 schema/样例", "low", True,
+        how="读取员工上传表格的异步索引 profile（列、行数、样例）；索引未就绪时返回状态供模型改策略。",
+        constraints=("仅本人上传附件", "xlsx/xls/csv 需索引 ready"),
+    ),
+    BuiltinDef(
+        "sys.sheet_query", "只读 SQL 查询已索引表格", "medium", True,
+        how="对 data/datasets 下 DuckDB/Parquet 视图执行单条 SELECT；结果限行，供大表问答。",
+        constraints=("仅本人上传且索引 ready", "禁止写语句与多语句", "返回行数有上限"),
     ),
     BuiltinDef(
         "sys.memory", "员工长期记忆", "medium", True,
         how="读写本系统 agent_employee_memory 表中的「当前员工」记忆；oa 只取服务端会话，模型无法指定他人。",
-        constraints=("敏感内容（身份证号、工资等）拒绝写入", "条数有上限", "与对话里「请记住」走同一套领域服务"),
+        constraints=("仅拒绝身份证号/手机号/银行卡等高敏写入", "条数有上限", "与对话里「请记住」走同一套领域服务"),
     ),
     BuiltinDef(
         "sys.cron", "定时触发已发布的流程或任务模板", "high", False, True, {"cron_max_jobs": 20},
@@ -111,6 +126,25 @@ BUILTIN_CATALOG: list[BuiltinDef] = [
         constraints=("须有 sandbox_policy", "仅允许包内相对脚本路径", "超时与输出有上限"),
     ),
     BuiltinDef(
+        "sys.script", "在沙箱中执行模型编写的 Python / Node 脚本", "high", True, True,
+        {
+            "script_timeout_seconds": 60,
+            "script_max_output_bytes": 262144,
+            "script_max_code_bytes": 65536,
+            "script_interpreters": ["python", "node"],
+        },
+        how=(
+            "把模型给出的源码写入租户/员工沙箱 run 目录后，用本机 Python 或 Node 执行；"
+            "PATH 仅含解释器目录，默认禁网；可用 WORKDIR 读写本次运行产物，配合 fs_* 处理沙箱文件。"
+        ),
+        constraints=(
+            "须有 sandbox_policy",
+            "仅允许 python / node",
+            "源码与输出体积、超时有上限",
+            "本机未安装对应解释器时调用失败",
+        ),
+    ),
+    BuiltinDef(
         "sys.skill_create", "创建员工个人 Agent Skill（需确认）", "medium", True,
         how="校验 SKILL.md 后签发员工确认卡；确认前不入库。配合 skill-creator 起草，oa-skill-persist 约定落盘。",
         constraints=("仅创建本人 Skill", "name 不可与系统包/他人冲突", "内容经 SKILL.md 校验", "须员工确认后落盘"),
@@ -139,7 +173,22 @@ def _p(label: str, description: str = "", *, required: bool = False, enum: tuple
 BUILTIN_MODEL_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
     "sys.time": {"timezone": _p("时区", "IANA 时区名，如 Asia/Shanghai；缺省为平台默认时区")},
     "sys.calc": {"expression": _p("表达式", "只支持数字与 + - * / // % ** 括号，如 (3+4)*2", required=True)},
-    "sys.export": {"content": _p("内容", "要导出的文本", required=True), "filename": _p("文件名")},
+    "sys.export": {
+        "content": _p("内容", "要导出的文本；也可改用 headers+rows"),
+        "filename": _p("文件名"),
+        "format": _p("格式", "xlsx/csv/html/md/json/txt", enum=("xlsx", "csv", "html", "md", "json", "txt")),
+        "headers": _p("表头", "JSON 数组，与 rows 联用"),
+        "rows": _p("行数据", "二维数组"),
+    },
+    "sys.export_bundle": {
+        "files": _p("文件列表", "[{filename,format,content|headers,rows}, ...]", required=True),
+        "filename": _p("zip 文件名", "默认 导出包.zip"),
+    },
+    "sys.sheet_profile": {"file_id": _p("附件 file_id", required=True)},
+    "sys.sheet_query": {
+        "file_id": _p("附件 file_id", required=True),
+        "sql": _p("只读 SQL", "SELECT ... FROM s_<sheet> ...", required=True),
+    },
     "sys.memory": {"action": _p("操作", "add 记住 / list 列出 / forget 忘记", enum=("add", "list", "forget")),
                    "text": _p("内容", "add 时为要记住的内容；forget 时为要忘记的内容关键字"),
                    "kind": _p("类别")},
@@ -159,6 +208,13 @@ BUILTIN_MODEL_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
     "sys.skill_exec": {
         "skill": _p("Skill 包名", "如 xlsx / pdf", required=True),
         "script": _p("脚本相对路径", "相对 Skill 包根，如 scripts/recalc.py", required=True),
+        "argv": _p("参数", "空格分隔的命令行参数，可选"),
+        "stdin": _p("标准输入", "可选文本"),
+    },
+    "sys.script": {
+        "language": _p("语言", "python 或 node（亦接受 py / js / javascript）", required=True,
+                       enum=("python", "node", "py", "js", "javascript")),
+        "code": _p("源码", "完整脚本正文；写入沙箱后执行", required=True),
         "argv": _p("参数", "空格分隔的命令行参数，可选"),
         "stdin": _p("标准输入", "可选文本"),
     },

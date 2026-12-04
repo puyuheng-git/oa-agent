@@ -33,7 +33,7 @@ def contract_for_spec(spec: Any | None) -> ToolContract:
     builtin_id = str(getattr(spec, "builtin_id", "") or "")
     timeout = float(getattr(spec, "timeout_seconds", 30) or 30)
 
-    if builtin_id == "sys.skill_exec" or requires_confirmation or risk == "high":
+    if builtin_id in ("sys.skill_exec", "sys.script") or requires_confirmation or risk == "high":
         effect = "write"
         idempotent = False
         reconcile = "manual_review"
