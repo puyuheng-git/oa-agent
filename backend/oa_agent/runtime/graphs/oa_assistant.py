@@ -41,7 +41,12 @@ from oa_agent.executor.tool_routing import route as route_tools
 from oa_agent.runtime import intent_rules, memory as memory_mod
 from oa_agent.runtime.intent_rules import DETAIL, LIST
 from oa_agent.runtime.context_budget import COMPRESSED_NOTE, fit_messages, input_budget_tokens
-from oa_agent.runtime.llm import ModelCallError, ModelConfig, invoke_json_failover
+from oa_agent.runtime.llm import (
+    DecisionRepairExhausted,
+    ModelCallError,
+    ModelConfig,
+    invoke_json_with_repair,
+)
 from oa_agent.runtime.model_payload import build_model_payload
 from oa_agent.observability.events import RunRecorder
 from oa_agent.security.prompt_guard import normalize_text, prepare_user_text, unwrap_untrusted, wrap_untrusted
@@ -273,6 +278,8 @@ class TravelState(TypedDict, total=False):
     meta_continue: bool
     meta_state: dict
     recent_fingerprints: list
+    # fail:{fingerprint} 列表，用于 max_tool_retries 统计同参失败次数
+    failed_tool_fingerprints: list
 
 
 class RunCancelled(Exception):
@@ -1563,6 +1570,59 @@ def _attachment_prompt_only(ctx: RunContext) -> dict | None:
     }
 
 
+def _on_decision_repair(ctx: RunContext, attempt: int, reason: str) -> None:
+    """纠错开始时打点，供进度投影显示「正在自我纠正…」。"""
+    try:
+        ctx.recorder.event(
+            "decision_repair",
+            node_name="understand",
+            status="running",
+            metadata={"attempt": attempt, "reason": (reason or "")[:200]},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _friendly_chat_after_repair(state: TravelState) -> dict:
+    """决策修复耗尽：对员工友好 chat，不暴露 JSON 协议错误。"""
+    has_obs = bool(state.get("recent_observation_ids"))
+    if has_obs:
+        reply = (
+            "这一步没能整理出稳定结论。已完成的查询结果仍可参考；"
+            "你可以换个说法再试，或说明要看的字段/范围。"
+        )
+    else:
+        reply = "暂时没理解清楚你的需求，请换个说法再试一次。"
+    return {
+        "intent": CHAT,
+        "tool": None,
+        "params": {},
+        "chat_reply": reply,
+        "steps": [],
+        "intent_source": "decision_repair",
+        "missing": [],
+    }
+
+
+def _invoke_decision_json(ctx: RunContext, messages: list, *, on_delta=None, on_reply_emitted=None,
+                          text_fallback=None) -> dict:
+    """understand / 附件环统一入口：非法 JSON 回灌纠错，耗尽抛 DecisionRepairExhausted。"""
+    pairs = ctx.candidates()
+    max_repairs = ctx.num("max_decision_repairs")
+
+    def _hook(attempt: int, reason: str) -> None:
+        _on_decision_repair(ctx, attempt, reason)
+
+    return invoke_json_with_repair(
+        pairs, messages, ctx.recorder, "understand",
+        max_repairs=max_repairs,
+        on_repair=_hook,
+        text_fallback=text_fallback,
+        on_delta=on_delta,
+        on_reply_emitted=on_reply_emitted,
+    )
+
+
 def _ask_json_for_attachments(ctx: RunContext, system: str, loop_messages, *, images=None):
     pairs = ctx.candidates()
     messages: list = [("system", system)]
@@ -1575,11 +1635,7 @@ def _ask_json_for_attachments(ctx: RunContext, system: str, loop_messages, *, im
         else:
             messages.append(("human", _fence_attachment_text(content)))
     messages, _user_cut = _fit_model_messages(messages, pairs, ctx)
-    raw = invoke_json_failover(
-        pairs, messages, ctx.recorder, "understand",
-        on_delta=None,
-        on_reply_emitted=None,
-    )
+    raw = _invoke_decision_json(ctx, messages, on_delta=None, on_reply_emitted=None)
     if str(raw.get("action") or "") == "chat":
         return {"action": "answer", "answer": str(raw.get("reply") or "")}
     return raw
@@ -1601,10 +1657,14 @@ def _ask_about_files(state: TravelState, ctx: RunContext, files) -> dict:
             return _ask_json_for_attachments(
                 ctx, system, enriched, images=projection.images if projection.mode == "full" else [],
             )
+        except DecisionRepairExhausted:
+            soft = _friendly_chat_after_repair(state)
+            return {"action": "answer", "answer": soft.get("chat_reply") or ""}
         except ModelCallError as exc:
             if projection.images and "image" in str(exc).lower():
                 raise _CannotViewImages from exc
-            raise
+            soft = _friendly_chat_after_repair(state)
+            return {"action": "answer", "answer": soft.get("chat_reply") or ""}
 
     parsed = _loop_to_parsed(run_loop(files, ask), projection.mode)
     if parsed.get("intent") == TOOL:
@@ -1784,9 +1844,16 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
             react_round=react_round, limits=limits, started_at=float(started_at),
         )
         if not verdict.ok:
+            has_obs = bool(state.get("recent_observation_ids"))
+            chat_reply = (
+                "当前任务未能在限定轮次内完成。已完成的查询结果仍可展示；"
+                "你可以基于已有结果继续追问，或换个说法再试。"
+                if has_obs else
+                "当前任务未能在限定轮次内完成。请换个更具体的说法再试。"
+            )
             return {
                 "tool_result": None, "reply": None, "handoff": None, "decision": None, "missing": [],
-                "chat_reply": "当前任务未能在限定轮次内完成。已完成的查询结果仍可展示，未完成步骤不会当作成功。",
+                "chat_reply": chat_reply,
                 "steps": [], "step_index": 0, "step_results": [], "chain_stop": None,
                 "memory_info": None, "intent": CHAT,
                 "finish_reason": verdict.finish_reason or FINISH_MAX_ROUNDS,
@@ -1811,6 +1878,7 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
         "office_display_refs": list(state.get("office_display_refs") or []),
         "finish_reason": state.get("finish_reason"),
         "recent_fingerprints": list(state.get("recent_fingerprints") or [])[-64:],
+        "failed_tool_fingerprints": list(state.get("failed_tool_fingerprints") or [])[-64:],
         "meta_state": dict(state.get("meta_state") or {}),
     }
     tools = ctx.tools()
@@ -1987,11 +2055,10 @@ def _understand(state: TravelState, ctx: RunContext, tools: dict) -> dict:
             ]
             messages, _user_cut = _fit_model_messages(messages, pairs, ctx)
             try:
-                raw = invoke_json_failover(
-                    pairs, messages, ctx.recorder, "understand",
-                    text_fallback=None, on_delta=None,
-                )
+                raw = _invoke_decision_json(ctx, messages, text_fallback=None, on_delta=None)
                 return _normalize_meta_llm(raw, tools, chat, ctx.num("chat_reply_max_chars"))
+            except DecisionRepairExhausted:
+                return {**_friendly_chat_after_repair(state), "intent_source": "decision_repair"}
             except ModelCallError:
                 return None
 
@@ -2034,8 +2101,8 @@ def _understand(state: TravelState, ctx: RunContext, tools: dict) -> dict:
         # ReAct 中间轮（已有 observation）禁止把 JSON/think 流式推给员工
         stream_ok = allow_chat and not (state.get("recent_observation_ids") or [])
         try:
-            raw = invoke_json_failover(
-                pairs, messages, ctx.recorder, "understand",
+            raw = _invoke_decision_json(
+                ctx, messages,
                 text_fallback=_text_as_chat if allow_chat else None,
                 on_delta=ctx.delta() if stream_ok else None,
                 on_reply_emitted=ctx.mark_reply_streamed if stream_ok else None,
@@ -2048,7 +2115,12 @@ def _understand(state: TravelState, ctx: RunContext, tools: dict) -> dict:
                     if COMPRESSED_NOTE not in reply:
                         parsed = {**parsed, "chat_reply": f"{reply}\n\n>{COMPRESSED_NOTE}"}
                 return {**parsed, "intent_source": "llm"}
+        except DecisionRepairExhausted:
+            return {**_friendly_chat_after_repair(state), "intent_source": "decision_repair"}
         except ModelCallError:
+            # 提供方故障等：仍不把内部协议错误甩给员工；有 observation 时友好收口
+            if state.get("recent_observation_ids") and allow_chat:
+                return {**_friendly_chat_after_repair(state), "intent_source": "model_fallback"}
             return None
         return None
 
@@ -2641,13 +2713,45 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
             args = capped
         args, _ = validate_args(spec, args)
 
-    # 记录同轮指纹供追踪；不再拦截同参重试，避免打断模型自由编排
+    # 同参失败指纹：超过 max_tool_retries 则不再执行，回灌 observation 让模型改参/chat
     fp = request_fingerprint(name, args)
     dup_key = f"{react_round}:{fp}"
     recent_fps = (recent_fps + [dup_key])[-64:]
+    failed_fps = list(state.get("failed_tool_fingerprints") or [])
+    fail_count = sum(1 for item in failed_fps if item == fp)
+    max_retries = max(0, int(ctx.num("max_tool_retries")))
+    ledger, obs_store, result_store = _react_stores(ctx)
+    if fail_count > max_retries:
+        summary = (
+            f"工具 {name} 相同参数已连续失败 {fail_count} 次，已达重试上限。"
+            "请勿重复同一调用；请改用 chat 向员工说明原因，或更换工具/参数。"
+        )
+        obs = build_observation(
+            task_id=task_id, run_id=run_id, execution_id="exec_retry_cap",
+            tool=name, round_no=react_round, step_index=index, status="error",
+            input_summary={"args": {k: str(v)[:80] for k, v in list(args.items())[:12]}},
+            summary=summary,
+            error={"code": "TOOL_RETRY_EXCEEDED", "message": summary, "retryable": False},
+        )
+        obs_ids = list(state.get("recent_observation_ids") or [])
+        if obs_store is not None:
+            obs_store.save(obs)
+            obs_ids = _append_obs_id(state, obs["observation_id"])
+        step["status"] = STEP_ERROR
+        steps[index] = step
+        return {
+            "tool_result": None, "handoff": None, "tool": name, "params": args,
+            "step_index": len(steps), "step_results": results, "steps": steps,
+            "tool_call_count": tool_call_count,
+            "tool_retry_count": fail_count,
+            "recent_observation_ids": obs_ids,
+            "recent_fingerprints": recent_fps,
+            "failed_tool_fingerprints": failed_fps[-64:],
+            "replan": True, "react_round": react_round + 1,
+            "intent": TOOL, "task_status": TASK_RUNNING, "chain_stop": None,
+        }
 
     tool_call_count += 1
-    ledger, obs_store, result_store = _react_stores(ctx)
     effect = effect_type_for_spec(spec)
     exec_rec = None
     execution_id = "exec_nolledger"
@@ -2809,12 +2913,15 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
             if step["step_id"] in (later.get("depends_on") or []):
                 later["status"] = STEP_SKIPPED
                 later["skip_reason"] = f"depends_on failed:{step['step_id']}"
+        failed_fps = (failed_fps + [fp])[-64:]
         return {
             "tool_result": None, "handoff": None, "tool": name, "params": args,
             "step_index": len(steps), "step_results": results, "steps": steps,
             "tool_call_count": tool_call_count,
+            "tool_retry_count": sum(1 for item in failed_fps if item == fp),
             "recent_observation_ids": obs_ids,
             "recent_fingerprints": recent_fps,
+            "failed_tool_fingerprints": failed_fps,
             "replan": True, "react_round": react_round + 1,
             "intent": TOOL, "task_status": TASK_RUNNING, "chain_stop": None,
         }
@@ -2921,6 +3028,7 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
         "pending_execution_ids": pending[-32:],
         "office_display_refs": display_refs[-20:],
         "recent_fingerprints": recent_fps,
+        "failed_tool_fingerprints": failed_fps[-64:],
         "task_status": TASK_RUNNING,
         "chain_stop": None,
     }

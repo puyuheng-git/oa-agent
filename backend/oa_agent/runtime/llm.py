@@ -229,6 +229,13 @@ class ModelCallError(Exception):
     reply_emitted = False  # 失败前 reply/answer 正文是否已流式推给用户（是则不得顺延，避免重复文本）
 
 
+class DecisionRepairExhausted(ModelCallError):
+    """非法 JSON 等协议错误经 max_decision_repairs 次纠错仍失败。"""
+
+
+REPAIR_SNIPPET_LIMIT = 500
+
+
 class ReplyStream:
     """增量输出对话页可见内容：`<think>…</think>`（若有）+ JSON 的 reply/answer 字段。
     无标签的英文推理不会输出；工具调用（无 reply/answer）不产生片段。"""
@@ -408,6 +415,75 @@ def invoke_json_failover(pairs: list[tuple[object, ModelConfig]], messages: list
             rec.model_logs[-1]["attempt"] = i + 1
         return parsed
     raise ModelCallError("没有可用的模型候选")  # 不可达：循环内必然 return 或 raise
+
+
+def _last_model_output(rec: RunRecorder) -> str:
+    if not rec.model_logs:
+        return ""
+    return str(rec.model_logs[-1].get("output_text") or "")
+
+
+def _repair_human_message(reason: str, raw_snippet: str) -> tuple[str, str]:
+    """构造回灌模型的纠错 human 消息；原文经 redact 截断，不把堆栈推给模型。"""
+    from oa_agent.observability.redact import redact
+
+    snippet = redact(raw_snippet or "", REPAIR_SNIPPET_LIMIT)
+    body = (
+        "【系统纠错】上一次输出不是可解析的单个 JSON 对象（或不符合约定）。"
+        f"原因：{reason}。"
+        "请只输出一个 JSON 对象，不要其它文字。可选形状示例："
+        '{"action":"chat","reply":"..."} 或 {"action":"tool","tool":"...","args":{...}} '
+        '或 {"action":"clarify","reply":"..."}。'
+        f"\n上次原文截断：\n{snippet or '(空)'}"
+    )
+    return ("human", body)
+
+
+def invoke_json_with_repair(
+    pairs: list[tuple[object, ModelConfig]],
+    messages: list,
+    rec: RunRecorder,
+    node_name: str,
+    *,
+    max_repairs: int = 2,
+    on_repair: Callable[[int, str], None] | None = None,
+    **kwargs,
+) -> dict:
+    """先走 failover；非法 JSON 等协议错误则把纠错消息追加进对话再试，最多 max_repairs 次。
+    提供方错误不走格式纠错。正文已流式输出则不再纠错（避免重复推送）。"""
+    msgs = list(messages)
+    repairs = 0
+    while True:
+        try:
+            return invoke_json_failover(pairs, msgs, rec, node_name, **kwargs)
+        except ModelCallError as exc:
+            # 提供方故障：failover 已用尽，无法靠「改成合法 JSON」修好
+            if is_provider_error(exc):
+                raise
+            if exc.reply_emitted:
+                raise
+            if repairs >= max(0, int(max_repairs)):
+                exhausted = DecisionRepairExhausted(str(exc))
+                exhausted.reply_emitted = bool(exc.reply_emitted)
+                raise exhausted from exc
+            repairs += 1
+            raw = _last_model_output(rec)
+            if on_repair is not None:
+                try:
+                    on_repair(repairs, str(exc))
+                except Exception:  # noqa: BLE001 — 进度回调失败不挡纠错
+                    pass
+            try:
+                rec.event(
+                    "decision_repair",
+                    node_name=node_name,
+                    status="running",
+                    metadata={"attempt": repairs, "reason": str(exc)[:200]},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            msgs = list(msgs)
+            msgs.append(_repair_human_message(str(exc), raw))
 
 
 def invoke_text(chat_model, cfg: ModelConfig, messages: list, rec: RunRecorder, node_name: str) -> str:

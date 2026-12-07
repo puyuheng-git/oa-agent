@@ -74,6 +74,7 @@ class AppRuntime:
         assert_production_kv(self.kv.current, self.settings)
         self.engine = AgentEngine(self.settings, self.session, self.tenant_id, self._run_timeout,
                                   self._retention_days, self.setting)
+        self.engine.progress_kv = self.kv
         self.engine.start()
         self._start_sheet_index_worker()
         from oa_agent.channels.wecom import WeComChannel  # 依赖 chat.service，延迟导入避免循环

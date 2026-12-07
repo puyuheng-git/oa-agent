@@ -42,6 +42,7 @@ def _fresh_turn_input(run_id: str, message: str, attachment_ids: list[str] | Non
         "recent_observation_ids": [],
         "pending_execution_ids": [],
         "recent_fingerprints": [],
+        "failed_tool_fingerprints": [],
         "office_display_refs": [],
         "finish_reason": None,
         "task_started_at": None,
@@ -108,6 +109,7 @@ class AgentEngine:
         self._stop = threading.Event()
         self._watchdog: threading.Thread | None = None
         self.tick_hooks: list[Callable[[], None]] = []
+        self.progress_kv = None  # AppRuntime 注入 KV，供续写运行恢复员工进度
 
     def _context(self, run_id: str) -> travel_query.RunContext:
         return self._contexts[run_id]
@@ -303,4 +305,26 @@ class AgentEngine:
                           model_call_count=run.model_call_count or 0, usages=list(run.usage_json or []),
                           started_at=run.started_at,
                           snapshot={c: getattr(run, c) for c in RUN_COLUMNS})
-        return rec.continue_after(max_seq)
+        rec.continue_after(max_seq)
+        self._bind_resumed_progress(rec)
+        return rec
+
+    def _bind_resumed_progress(self, rec: RunRecorder) -> None:
+        """续写已有运行时接上员工进度。过期巡检不经 chat.service，也要能收束快照。"""
+        holder = getattr(self, "progress_kv", None)
+        current = getattr(holder, "current", None) if holder is not None else None
+        if current is None or rec.progress is not None:
+            return
+        hours = 24
+        if self._setting is not None:
+            try:
+                raw = self._setting("chat", "run_context_ttl_hours")
+                if raw not in (None, ""):
+                    hours = int(raw)
+            except (TypeError, ValueError):
+                hours = 24
+        if hours < 1:
+            hours = 24
+        from oa_agent.observability.progress import bind_progress
+        ttl = hours * 3600
+        bind_progress(rec, current, ttl)
