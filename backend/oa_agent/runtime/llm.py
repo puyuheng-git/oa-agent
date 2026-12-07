@@ -136,6 +136,7 @@ def resolve_model(db: Session, vault: SecretVault, tenant_id: str, model_id: int
 def build_chat_model(cfg: ModelConfig):
     from langchain_openai import ChatOpenAI
 
+    _patch_chat_openai_reasoning()
     # 超时以后台 Provider 配置为准；复杂 ReAct / 附件任务可能需要数分钟
     timeout_sec = max(1, int(cfg.timeout or 600))
     kwargs = {"model": cfg.model_name, "base_url": cfg.base_url, "api_key": cfg.api_key or "not-set",
@@ -144,7 +145,84 @@ def build_chat_model(cfg: ModelConfig):
         kwargs["temperature"] = cfg.params["temperature"]
     if "max_tokens" in cfg.params:
         kwargs["max_tokens"] = cfg.params["max_tokens"]
+    # 智谱 thinking / DeepSeek 等常见开关：原样塞进 extra_body，避免 ChatOpenAI 拒收未知顶层字段
+    extra_body = {}
+    for key in ("thinking", "enable_thinking", "reasoning"):
+        if key in cfg.params:
+            extra_body[key] = cfg.params[key]
+    if extra_body:
+        kwargs["extra_body"] = extra_body
     return ChatOpenAI(**kwargs)
+
+
+def _raw_message_reasoning(response) -> str:
+    """从 chat.completions 原始响里取出 reasoning_content（含 pydantic model_extra）。"""
+    try:
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            raw = (choices[0].get("message") or {}) if choices else {}
+            val = raw.get("reasoning_content")
+            if val is None:
+                val = raw.get("reasoning")
+            return val if isinstance(val, str) else ""
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            return ""
+        raw = choices[0].message
+        val = getattr(raw, "reasoning_content", None)
+        if val is None:
+            val = getattr(raw, "reasoning", None)
+        if val is None:
+            extra = getattr(raw, "model_extra", None) or {}
+            val = extra.get("reasoning_content") or extra.get("reasoning")
+        return val if isinstance(val, str) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _patch_chat_openai_reasoning() -> None:
+    """给 ChatOpenAI 打补丁：保留第三方网关的 reasoning_content / reasoning。
+
+    langchain_openai 官方只跟 OpenAI 规范，会丢掉 GLM、DeepSeek 等字段；不补的话
+    `_call` 永远看不到思考增量，对话页也就没有思考过程。
+    """
+    from langchain_openai import ChatOpenAI
+
+    if getattr(ChatOpenAI, "_oa_reasoning_patched", False):
+        return
+
+    orig_chunk = ChatOpenAI._convert_chunk_to_generation_chunk
+    orig_result = ChatOpenAI._create_chat_result
+
+    def convert_chunk(self, chunk, default_chunk_class, base_generation_info):
+        generation_chunk = orig_chunk(self, chunk, default_chunk_class, base_generation_info)
+        if generation_chunk is None:
+            return None
+        choices = (
+            chunk.get("choices")
+            or (chunk.get("chunk") or {}).get("choices")
+            or []
+        )
+        if not choices:
+            return generation_chunk
+        delta = choices[0].get("delta") or {}
+        reasoning = delta.get("reasoning_content")
+        if reasoning is None:
+            reasoning = delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            generation_chunk.message.additional_kwargs["reasoning_content"] = reasoning
+        return generation_chunk
+
+    def create_result(self, response, generation_info=None):
+        result = orig_result(self, response, generation_info)
+        reasoning = _raw_message_reasoning(response)
+        if reasoning and result.generations:
+            result.generations[0].message.additional_kwargs["reasoning_content"] = reasoning
+        return result
+
+    ChatOpenAI._convert_chunk_to_generation_chunk = convert_chunk  # type: ignore[method-assign]
+    ChatOpenAI._create_chat_result = create_result  # type: ignore[method-assign]
+    ChatOpenAI._oa_reasoning_patched = True
 
 
 class ModelCallError(Exception):
@@ -239,22 +317,30 @@ def _decode_partial(raw: str) -> str:
 
 
 def _call(chat_model, messages: list, on_piece: Callable[[str], None] | None):
-    """返回 (最终文本, usage)。有流式回调且模型支持 stream 时逐段读取，否则一次性 invoke。"""
+    """返回 (最终文本, usage)。有流式回调且模型支持 stream 时逐段读取，否则一次性 invoke。
+
+    最终文本会把提供方 reasoning（GLM `reasoning_content` / 内容块 thinking）收成
+    `<think>…</think>` 前缀，再接正文，供 ReplyStream 与前端思考区使用。
+    """
     if on_piece is None or not hasattr(chat_model, "stream"):
         resp = chat_model.invoke(messages)
         usage = (resp.response_metadata or {}).get("token_usage") or getattr(resp, "usage_metadata", None)
-        return _final_text(resp.content), usage
+        return _message_to_text(resp), usage
     parts: list[str] = []
     usage = None
+    assembler = _ThinkAssembler()
     for chunk in chat_model.stream(messages):
-        piece = _final_text(getattr(chunk, "content", ""))
-        if piece:
+        for piece in assembler.feed_message(chunk):
             parts.append(piece)
             on_piece(piece)
         usage = getattr(chunk, "usage_metadata", None) or usage
         meta = getattr(chunk, "response_metadata", None) or {}
         usage = meta.get("token_usage") or usage
-    return "".join(parts), (dict(usage) if usage else None)
+    for piece in assembler.close():
+        parts.append(piece)
+        on_piece(piece)
+    # 优先用拼接后的可见片段；若全程无回调片段（极端空输出），回退 assembler 全文
+    return ("".join(parts) or assembler.text()), (dict(usage) if usage else None)
 
 
 def invoke_json(chat_model, cfg: ModelConfig, messages: list, rec: RunRecorder, node_name: str,
@@ -328,7 +414,8 @@ def invoke_text(chat_model, cfg: ModelConfig, messages: list, rec: RunRecorder, 
     """调用模型取纯文本输出（如会话摘要）；同样记录 model_call 事件。空输出视为失败。"""
     call = _LoggedCall(cfg, messages, rec, node_name)
     text, usage = call.run(chat_model, None)
-    text = text.strip()
+    # 摘要只要正文，去掉提供方 reasoning 转成的 `<think>` 段
+    text = _strip_think_blocks(text).strip()
     call.finish(text, usage, {"text": text} if text else None, "模型没有输出内容")
     return text
 
@@ -384,20 +471,110 @@ def complete_json(chat_model, messages: list) -> dict:
         resp = chat_model.invoke(messages)
     except Exception as exc:  # noqa: BLE001
         raise ModelCallError(f"{type(exc).__name__}: {exc}") from exc
-    parsed = _parse_json(_final_text(resp.content))
+    parsed = _parse_json(_strip_think_blocks(_message_to_text(resp)))
     if not isinstance(parsed, dict):
         raise ModelCallError("模型输出不是合法 JSON 对象")
     return parsed
 
 
-def _final_text(content) -> str:
-    """只取最终文本块；提供方返回的 thinking/reasoning 块不记录、不展示。"""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(b.get("text", "") if isinstance(b, dict) and b.get("type") == "text" else
-                       (b if isinstance(b, str) else "") for b in content)
+def _reasoning_from_message(msg) -> str:
+    """从消息 additional_kwargs / response_metadata 取推理字段（流式增量或整段）。"""
+    for bag in (
+        getattr(msg, "additional_kwargs", None) or {},
+        getattr(msg, "response_metadata", None) or {},
+    ):
+        for key in ("reasoning_content", "reasoning"):
+            val = bag.get(key)
+            if isinstance(val, str) and val:
+                return val
     return ""
+
+
+def _split_content(content) -> tuple[str, str]:
+    """拆内容块为 (thinking, answer)。字符串整段当正文；thinking/reasoning 块进思考。"""
+    if isinstance(content, str):
+        return "", content
+    if not isinstance(content, list):
+        return "", ""
+    thinks: list[str] = []
+    texts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            texts.append(block)
+            continue
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind in ("thinking", "reasoning", "reasoning_content"):
+            for key in ("thinking", "reasoning", "reasoning_content", "text"):
+                val = block.get(key)
+                if isinstance(val, str) and val:
+                    thinks.append(val)
+                    break
+            continue
+        if kind == "text" or (kind is None and "text" in block):
+            texts.append(str(block.get("text") or ""))
+    return "\n".join(thinks), "".join(texts)
+
+
+def _message_to_text(msg) -> str:
+    """把一条模型消息收成 `<think>…</think>` + 正文（无思考则只有正文）。"""
+    block_think, answer = _split_content(getattr(msg, "content", msg))
+    field_think = _reasoning_from_message(msg) if not isinstance(msg, (str, list)) else ""
+    thinking = "\n".join(p for p in (block_think, field_think) if p).strip()
+    return wrap_think(thinking, answer)
+
+
+class _ThinkAssembler:
+    """把分离的 reasoning 增量与正文增量，拼成带 `<think>` 标签的可见文本流。"""
+
+    def __init__(self) -> None:
+        self._thinking = ""
+        self._answer = ""
+        self._opened = False
+        self._closed = False
+
+    def feed_message(self, msg) -> list[str]:
+        block_think, answer = _split_content(getattr(msg, "content", ""))
+        field_think = _reasoning_from_message(msg)
+        pieces: list[str] = []
+        for part in (block_think, field_think):
+            if part:
+                pieces.extend(self._feed_thinking(part))
+        if answer:
+            pieces.extend(self._feed_answer(answer))
+        return pieces
+
+    def close(self) -> list[str]:
+        """流结束时若只开了思考未闭合，补上 `</think>`。"""
+        if self._opened and not self._closed:
+            self._closed = True
+            return ["</think>"]
+        return []
+
+    def text(self) -> str:
+        return wrap_think(self._thinking, self._answer)
+
+    def _feed_thinking(self, piece: str) -> list[str]:
+        self._thinking += piece
+        if not self._opened:
+            self._opened = True
+            return [f"<think>{piece}"]
+        return [piece]
+
+    def _feed_answer(self, piece: str) -> list[str]:
+        out: list[str] = []
+        if self._opened and not self._closed:
+            self._closed = True
+            out.append("</think>\n")
+        self._answer += piece
+        out.append(piece)
+        return out
+
+
+def _final_text(content) -> str:
+    """兼容旧调用：只取正文（不含提供方 reasoning 块）。新逻辑请用 `_message_to_text`。"""
+    return _split_content(content)[1]
 
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.I | re.S)
