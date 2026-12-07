@@ -247,6 +247,8 @@ class RunRecorder:
     failed_node: str | None = None
     started_at: datetime | None = None
     snapshot: dict = field(default_factory=dict)
+    progress: Any = None  # ProgressProjector | None
+    on_progress: Any = None  # Callable[[dict], None] | None
     _seq: Any = field(default_factory=lambda: itertools.count(1))
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -262,7 +264,7 @@ class RunRecorder:
               operator_id: str | None = None) -> None:
         with self._lock:
             seq = next(self._seq)
-        self.sink.emit({
+        payload = {
             "event_id": new_event_id(),
             "run_id": self.run_id,
             "seq": seq,
@@ -281,7 +283,15 @@ class RunRecorder:
             "retry_count": retry_count,
             "operator_id": operator_id,
             "metadata_json": metadata,
-        })
+        }
+        self.sink.emit(payload)
+        if self.progress is not None:
+            try:
+                snap = self.progress.apply(payload)
+                if self.on_progress is not None:
+                    self.on_progress(snap)
+            except Exception:  # noqa: BLE001
+                log.exception("progress 投影失败 run_id=%s", self.run_id)
 
 
 def _summary(value: Any) -> str | None:

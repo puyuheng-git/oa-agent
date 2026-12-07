@@ -41,6 +41,7 @@ from oa_agent.executor.tags import EmptyTagProvider
 from oa_agent.executor.visibility import PrincipalContext, VisibilityService
 from oa_agent.observability import conversation
 from oa_agent.observability.events import RunRecorder
+from oa_agent.observability.progress import bind_progress
 from oa_agent.runtime import confirmation
 from oa_agent.runtime.confirmation import ConfirmationError
 from oa_agent.runtime.graphs import travel_query, travel_reimburse_submit
@@ -416,8 +417,9 @@ def guard_message(rt: AppRuntime, session: ChatSession, message: str, client_msg
 
 def handle_message(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str,
                    session_key: str = "", on_delta: Callable[[str], None] | None = None,
+                   on_progress: Callable[[dict], None] | None = None,
                    attachment_ids: list[str] | None = None) -> dict:
-    """on_delta：流式回调，每次收到回复正文的新增片段；渠道自行累积并节流刷新"""
+    """on_delta：流式回调，每次收到回复正文的新增片段；on_progress：RunProgress 快照"""
     ids = list(attachment_ids or [])
     if ids:
         from oa_agent.chat.attachment_files import bind_uploads
@@ -431,8 +433,24 @@ def handle_message(rt: AppRuntime, session: ChatSession, message: str, correlati
                 file_ids=ids,
             )
     _supersede_waiting(rt, session)
-    return start_run(rt, session, message, correlation_id, session_key=session_key, on_delta=on_delta,
-                     attachment_ids=ids)
+    return start_run(
+        rt,
+        session,
+        message,
+        correlation_id,
+        session_key=session_key,
+        on_delta=on_delta,
+        on_progress=on_progress,
+        attachment_ids=ids,
+    )
+
+
+def attach_progress(rt: AppRuntime, rec: RunRecorder, on_progress: Callable[[dict], None] | None = None) -> None:
+    """把员工进度挂到记录器。已有快照会灌入；进行中的投影不重置。"""
+    if rec.progress is not None:
+        return
+    ttl = int(setting(rt, "chat", "run_context_ttl_hours")) * 3600
+    bind_progress(rec, rt.kv.current, ttl, on_progress)
 
 
 def _supersede_waiting(rt: AppRuntime, session: ChatSession) -> None:
@@ -449,6 +467,7 @@ def _supersede_waiting(rt: AppRuntime, session: ChatSession) -> None:
                                        error_code="RUN_SUPERSEDED", error_summary="员工发起了新的请")
                 InterventionService.cancel_open_for_run(db, run.run_id, f"employee:{session.oa}", "员工发起了新的请")
             rec = engine.recorder_for_run(run)
+            attach_progress(rt, rec)
             rec.event("run_superseded", status=CANCELLED, operator_id=f"employee:{session.oa}")
             rec.event("run_end", status=CANCELLED, error_code="RUN_SUPERSEDED")
     except (SQLAlchemyError, StaleState):
@@ -458,6 +477,7 @@ def _supersede_waiting(rt: AppRuntime, session: ChatSession) -> None:
 def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str, *, session_key: str,
               run_id: str | None = None, parent_run_id: str | None = None, operator: str | None = None,
               on_delta: Callable[[str], None] | None = None,
+              on_progress: Callable[[dict], None] | None = None,
               attachment_ids: list[str] | None = None) -> dict:
     engine = rt.engine
     release = current_release(rt)
@@ -465,6 +485,8 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
     domain = multi_agent.pick_domain(message, domains)
     rec = RunRecorder(run_id=run_id or new_run_id(), thread_id=session.thread_id, oa=session.oa,
                       correlation_id=correlation_id, sink=engine.sink)
+    # 员工进度：KV 持久化 + 可选 SSE 回调（投影失败不挡主流程）
+    attach_progress(rt, rec, on_progress)
     tracked = engine.runs.start(rec, channel=session.channel, agent_id=travel_query.AGENT_ID,
                                 workflow_id=travel_query.WORKFLOW_ID, workflow_version=travel_query.WORKFLOW_VERSION,
                                 business_type=travel_query.BUSINESS_TYPE, config_release_id=release.release_id,
@@ -808,6 +830,7 @@ def _drive(rt: AppRuntime, rec: RunRecorder, session: ChatSession, config: dict,
         return _error_reply(rt, rec, "RUN_CANCELLED", "", tracked, final)
     except (ToolError, AppError) as exc:
         code = getattr(exc, "code", "RUN_FAILED")
+        # 可回灌的工具错误应在图内转 observation；若仍冒泡到此，对员工用业务友好文案
         final = engine.runs.finish(rec, FAILED, error_code=code, error_summary=exc.message)
         return _error_reply(
             rt, rec, code, exc.message, tracked, final,
@@ -815,9 +838,24 @@ def _drive(rt: AppRuntime, rec: RunRecorder, session: ChatSession, config: dict,
             getattr(exc, "http_status", None),
         )
     except Exception as exc:  # noqa: BLE001
+        from oa_agent.runtime.llm import DecisionRepairExhausted, ModelCallError
+
+        # 协议/模型输出问题：审计记内部原因，员工只看友好说明（非 type:error 红条）
+        if isinstance(exc, (DecisionRepairExhausted, ModelCallError)):
+            log.warning("运行 %s 模型决策失败（已对员工脱敏）：%s", rec.run_id, exc)
+            final = engine.runs.finish(
+                rec, SUCCEEDED, error_code=None, error_summary=f"{type(exc).__name__}: {exc}",
+            )
+            reply = {
+                "type": "markdown",
+                "content": "暂时没理解清楚你的需求，请换个说法再试一次。",
+                "data": None,
+            }
+            store_reply(rt, rec.run_id, reply)
+            return _result(rec, final, reply, tracked)
         log.exception("运行 %s 失败", rec.run_id)
         final = engine.runs.finish(rec, FAILED, error_code="RUN_FAILED", error_summary=f"{type(exc).__name__}: {exc}")
-        return _error_reply(rt, rec, "RUN_FAILED", "", tracked, final)
+        return _error_reply(rt, rec, "RUN_FAILED", str(exc), tracked, final)
 
     interrupts = state.get("__interrupt__")
     if interrupts:
@@ -946,6 +984,7 @@ def confirm_write(
         except ConfirmationError as exc:
             raise AppError(400, exc.code, exc.message) from exc
         rec = engine.recorder_for_run(run, correlation_id)
+        attach_progress(rt, rec)
         reply = {"type": "markdown", "content": "已取消本次确认，未提交。", "data": None}
         final = engine.runs.finish(rec, SUCCEEDED)
         store_reply(rt, rec.run_id, reply)
@@ -957,6 +996,7 @@ def confirm_write(
     except ConfirmationError as exc:
         raise AppError(400, exc.code, exc.message) from exc
     rec = engine.recorder_for_run(run, correlation_id)
+    attach_progress(rt, rec)
     rec.event("employee_confirm", status=RUNNING, operator_id=f"employee:{session.oa}",
               metadata={"task_id": task_id})
     try:
@@ -1029,6 +1069,7 @@ def _confirm_skill_pack(
     except AppError:
         raise
     rec = engine.recorder_for_run(run, correlation_id)
+    attach_progress(rt, rec)
     rec.event(
         "employee_confirm",
         status=RUNNING,
@@ -1117,6 +1158,23 @@ def _result(rec: RunRecorder, status: str, reply: dict, tracked: bool) -> dict:
             "tool_calls": rec.tool_call_count, "observability": "ok" if tracked else "degraded"}
 
 
+_INTERNAL_ERROR_MARKERS = (
+    "合法 JSON",
+    "MODEL_OUTPUT",
+    "DecisionRepair",
+    "Traceback",
+    "模型输出不是",
+)
+
+
+def _scrub_internal_error_text(content: str, fallback: str) -> str:
+    """员工可见文案不得出现协议/堆栈类内部话术。"""
+    text_out = content or ""
+    if any(marker in text_out for marker in _INTERNAL_ERROR_MARKERS):
+        return fallback
+    return text_out
+
+
 def user_reply_for(
     rt: AppRuntime,
     code: str,
@@ -1125,11 +1183,22 @@ def user_reply_for(
     http_status: int | None = None,
 ) -> dict:
     """hint：office-api 返回给员工的提示语（业务校验失败等），有则原样展示，比通用错误更有用"""
+    soft = text(rt, "generic_failure").replace("{message}", "")
     mapped = employee_facing_error(code, hint=hint, http_status=http_status)
     if mapped:
-        return {"type": "error", "content": mapped, "data": None, "error_code": code}
+        return {
+            "type": "error",
+            "content": _scrub_internal_error_text(mapped, soft),
+            "data": None,
+            "error_code": code,
+        }
     if code == "ATTACHMENT_CORRUPT":
-        return {"type": "error", "content": hint or message, "data": None, "error_code": code}
+        return {
+            "type": "error",
+            "content": _scrub_internal_error_text(hint or message, soft),
+            "data": None,
+            "error_code": code,
+        }
     # token 过期 / 上游「请登录」：统一文案与 error_code，企微可据此自动续期
     from oa_agent.integrations.open_oa import looks_like_login_hint
 
@@ -1138,10 +1207,30 @@ def user_reply_for(
         content = text(rt, "office_token_expired").replace("{message}", message)
         return {"type": "error", "content": content, "data": None, "error_code": "OFFICE_TOKEN_EXPIRED"}
     if hint:
-        return {"type": "error", "content": f"业务系统提示：{hint}", "data": None, "error_code": code}
+        return {
+            "type": "error",
+            "content": _scrub_internal_error_text(f"业务系统提示：{hint}", soft),
+            "data": None,
+            "error_code": code,
+        }
+    # 模型协议类失败：对员工表现为可重试的友好说明，不暴露 JSON 协议细节
+    if code in ("MODEL_OUTPUT_INVALID", "MODEL_CALL_FAILED", "RUN_FAILED") and any(
+        marker in (message or "") for marker in _INTERNAL_ERROR_MARKERS
+    ):
+        return {
+            "type": "markdown",
+            "content": "暂时没处理完成，请换个说法再试一次。",
+            "data": None,
+            "error_code": None,
+        }
     key = USER_MESSAGE_KEYS.get(code) or ("upstream_unavailable" if code.startswith("UPSTREAM") else "generic_failure")
     content = text(rt, key).replace("{message}", message)
-    return {"type": "error", "content": content, "data": None, "error_code": code}
+    return {
+        "type": "error",
+        "content": _scrub_internal_error_text(content, soft),
+        "data": None,
+        "error_code": code,
+    }
 
 
 def _error_reply(rt: AppRuntime, rec: RunRecorder, code: str, message: str, tracked: bool,
@@ -1160,6 +1249,7 @@ def resume_run(rt: AppRuntime, run: Run, session: ChatSession, operator: str, co
     engine.runs.transition(run.run_id, WAITING_HUMAN, RUNNING, error_code=None, error_summary=None,
                            failed_node=None)
     rec = engine.recorder_for_run(run, correlation_id)
+    attach_progress(rt, rec)
     rec.event("operator_resume", status=RUNNING, operator_id=operator, metadata=decision)
     release = release_for_run(rt, run)
     return _drive(rt, rec, session, release.config, True,
@@ -1175,6 +1265,7 @@ def terminate_run(rt: AppRuntime, run: Run, operator: str, reason: str, db) -> N
 
 def after_terminate(rt: AppRuntime, run: Run, operator: str, reason: str) -> None:
     rec = rt.engine.recorder_for_run(run)
+    attach_progress(rt, rec)
     rec.event("operator_terminate", status=FAILED, operator_id=operator, metadata={"reason": reason})
     rec.event("run_end", status=FAILED, error_code="HUMAN_TERMINATED", error_summary=f"管理员终止：{reason}")
     store_reply(rt, run.run_id, user_reply_for(rt, "HUMAN_TERMINATED"))
@@ -1206,6 +1297,7 @@ def after_cancel(rt: AppRuntime, run: Run, status: str, operator: str, reason: s
     if status == CANCEL_REQUESTED:
         engine.request_cancel(run.run_id)
     rec = engine.recorder_for_run(run)
+    attach_progress(rt, rec)
     rec.event("operator_cancel", status=status, operator_id=operator, metadata={"reason": reason})
     if status == CANCELLED:
         rec.event("run_end", status=CANCELLED, error_code="RUN_CANCELLED", error_summary="管理员取消了运行")

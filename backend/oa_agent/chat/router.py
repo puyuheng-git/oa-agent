@@ -39,6 +39,7 @@ from oa_agent.chat.threads import (
 )
 from oa_agent.db.models import ConversationMessage, ExportFile, Run
 from oa_agent.errors import AppError
+from oa_agent.observability.progress_store import load_progress
 from oa_agent.runtime.run_service import TERMINAL
 from oa_agent.runtime_state import get_runtime
 
@@ -745,6 +746,11 @@ def post_message(body: MessageIn, request: Request, auth: ChatAuth = Depends(cha
 SSE_HEARTBEAT = 15  # 秒：无输出时发注释行，防止代理/负载均衡因空闲断开
 
 
+def _sse_terminal(event: str) -> bool:
+    """SSE 流仅在 done/error 时结束；delta 与 progress 继续推送。"""
+    return event in ("done", "error")
+
+
 def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(jsonable_encoder(data), ensure_ascii=False)}\n\n"
 
@@ -761,9 +767,16 @@ def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depe
 
     def work() -> None:
         try:
-            result = handle_message(rt, session, body.message.strip(), correlation_id, session_key=key,
-                                    on_delta=lambda piece: events.put(("delta", {"text": piece})),
-                                    attachment_ids=body.attachment_ids)
+            result = handle_message(
+                rt,
+                session,
+                body.message.strip(),
+                correlation_id,
+                session_key=key,
+                on_delta=lambda piece: events.put(("delta", {"text": piece})),
+                on_progress=lambda snap: events.put(("progress", snap)),
+                attachment_ids=body.attachment_ids,
+            )
             events.put(("done", result))
         except AppError as exc:
             events.put(("error", {"code": exc.code, "message": exc.message}))
@@ -781,7 +794,7 @@ def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depe
                 yield ": ping\n\n"
                 continue
             yield _sse(event, data)
-            if event != "delta":
+            if _sse_terminal(event):
                 return
 
     return StreamingResponse(stream(), media_type="text/event-stream",
@@ -879,6 +892,28 @@ def get_run(run_id: str, request: Request, auth: ChatAuth = Depends(chat_auth)):
         reply = user_reply_for(rt, run.error_code) if run.error_code else {
             "type": "text", "content": "结果已过期，请重新提问。", "data": None}
     return {"run_id": run_id, "run_status": run.run_status, "done": done, "reply": reply}
+
+
+@router.get("/runs/{run_id}/progress")
+def get_run_progress(
+    run_id: str,
+    request: Request,
+    auth: ChatAuth = Depends(chat_auth),
+    after_seq: int | None = Query(None, ge=0),
+):
+    """员工轮询本人运行的进度快照（与 SSE progress 同源 KV）。"""
+    rt = get_runtime(request)
+    with rt.session() as db:
+        run = db.scalar(sa.select(Run).where(Run.tenant_id == rt.tenant_id, Run.run_id == run_id))
+    if run is None or run.oa != auth.session.oa:
+        raise AppError(404, "NOT_FOUND", "记录不存在")
+    snap = load_progress(rt.kv.current, run_id)
+    if snap is None:
+        raise AppError(404, "PROGRESS_NOT_FOUND", "进度暂不可用")
+    seq = int(snap.get("seq") or 0)
+    if after_seq is not None and seq <= after_seq:
+        return Response(status_code=204)
+    return snap
 
 
 # ---- Agent Skill 包（个人库 / 市场）----
