@@ -137,7 +137,7 @@ def build_chat_model(cfg: ModelConfig):
     from langchain_openai import ChatOpenAI
 
     # 超时以后台 Provider 配置为准；复杂 ReAct / 附件任务可能需要数分钟
-    timeout_sec = max(1, int(cfg.timeout or 60))
+    timeout_sec = max(1, int(cfg.timeout or 600))
     kwargs = {"model": cfg.model_name, "base_url": cfg.base_url, "api_key": cfg.api_key or "not-set",
               "timeout": timeout_sec, "max_retries": 0, "stream_usage": True}
     if "temperature" in cfg.params:

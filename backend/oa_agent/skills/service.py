@@ -715,7 +715,8 @@ def install_from_market(db: Session, *, tenant_id: str, oa: str, pack_id: int) -
 # 系统包清单见 skills/system_seed.py（本地薄层 + GitHub 路径）
 OA_SKILL_PERSIST_PROMPT = """## Skill 渐进披露（DSH / agentskills）
 - 上方目录只有 name 与 description 摘要，不能当作操作步骤。
-- 任务匹配某 Skill 时，先调用 builtin.skill（参数 name=精确包名）加载完整 SKILL.md，再严格按正文执行。
+- 仅当员工明确需要目录中某包的文件创建/编辑/脚本能力时，才调用 builtin.skill（name=精确包名）加载 SKILL.md，再严格按正文执行。
+- 普通问答、页面说明、对话内 Markdown 图表/表格整理：直接 chat，不要加载办公类 Skill。
 - 正文要求读 references/assets 时用 builtin.skill_read；跑 scripts 时用 builtin.skill_exec。
 - 创建/修订个人 Skill：遵循 skill-creator（若已启用），落盘用 builtin.skill_create / builtin.skill_update（须确认卡）。
 - 偏好/短事实用 Memory，不要建成 Skill。

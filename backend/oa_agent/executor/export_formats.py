@@ -49,6 +49,16 @@ def safe_filename(raw: object, *, default: str = "导出", ext: str = "txt") -> 
     return name[:80]
 
 
+def _looks_like_authored_html(text: str) -> bool:
+    """模型已写出的网页，不能再按逗号拆成表格（CSS 的 font-family 等会被切碎）。"""
+    sample = (text or "").lstrip()[:4000].lower()
+    if not sample.startswith("<"):
+        return False
+    if sample.startswith("<!doctype") or sample.startswith("<html"):
+        return True
+    return any(mark in sample for mark in ("<style", "<svg", "<body", "<head", "<canvas"))
+
+
 def encode_export(
     *,
     fmt: str,
@@ -83,6 +93,8 @@ def encode_export(
         return buf.getvalue().encode("utf-8")
 
     text = content if isinstance(content, str) else ""
+    if fmt == "html" and _looks_like_authored_html(text):
+        return text.encode("utf-8")
     if fmt == "xlsx":
         return content_to_xlsx(text)
     if fmt == "csv":

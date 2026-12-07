@@ -76,6 +76,9 @@ _EXPORT_RE = re.compile(
 )
 _EXPORT_PREVIOUS_RE = re.compile(r"这条|这个|这份|刚才|上面|上一条|刚才那")
 _EXPORT_BUNDLE_RE = re.compile(r"这些|全部|以上|汇总|所有|一起|合并")
+# 与对话壳 composeWireMessage / splitWireMessage 对齐；规则意图只看员工原文
+_PAGE_SNAPSHOT_START = "<!-- OA_PAGE_SNAPSHOT_V1 -->"
+_PAGE_SNAPSHOT_END = "<!-- /OA_PAGE_SNAPSHOT_V1 -->"
 EXPORT_HINT = (
     "\n- 员工要求导出、下载、保存为文件、发文件/表格时，必须调用工具 builtin.export，"
     "不要只用文字声称已经导出，也不要回复「还没有可导出的内容」。"
@@ -197,7 +200,7 @@ MEMORY_ACTIONS_PROMPT = """3. 员工明确要求你长期记住或忘记某事�
 CHAIN_PROMPT = """4. ReAct：根据 Tool observations 决定下一步；需要工具时输出 tool（可多 steps），得出结论时输出 chat。
 {{"action": "tool", "steps": [{{"tool": "工具A", "args": {{...}}}}, {{"tool": "工具B", "args": {{"参数": {{"$ref": "step1.list[0].字段"}}}}}}]}}
 - 同批 steps 可写 $ref（系统代取值）；批结束后结果会进入 observations，你下一轮能看见摘要。
-- 匹配 Skill 目录时先 builtin.skill 加载正文，再按正文决定 skill_read/skill_exec/业务工具或直接回答。
+- 仅当员工需要某 Skill 包的文件/脚本能力，且该包出现在目录中时，才 builtin.skill 加载正文；对话内 Markdown 图表/表格/总结直接 chat，不要为「看起来像表格」去加载办公 Skill。
 - 不要把 Skill 说明书或工具原始 JSON 整段贴给员工；可自由用 Markdown 重组 observations 中的真实字段作答，勿编造未出现的值。
 - 同批最多 {max_steps} 步；一步能完成的不要拆。
 - 文件类工具失败时优先换参/换格式/分段或导出重试；非文件类工具连续失败且换参无效时再 chat 说明原因与已掌握信息。
@@ -586,15 +589,45 @@ def _skill_edit_skill() -> SkillState:
     )
 
 
+# Anthropic 办公包：描述含 charting/report 等，极易在纯对话场景被当成「适用 Skill」。
+# 仅在附件、/slash 或消息含明确文件信号时进入模型目录（结构性门控，不是提示词禁令）。
+_OFFICE_FILE_SKILL_NAMES = frozenset({"xlsx", "docx", "pdf", "pptx"})
+_OFFICE_FILE_SKILL_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"/(?:xlsx|docx|pdf|pptx)\b|"
+    r"\.(?:xlsx|xlsm|xls|csv|tsv|docx|dotx|pdf|pptx|potx)\b|"
+    r"\bexcel\b|\bspreadsheet\b|\bworkbook\b|"
+    r"电子表格|工作簿|表格文件|"
+    r"\bword\b|word文档|\bdocx\b|"
+    r"\bpdf\b|pdf文件|"
+    r"\bpptx?\b|幻灯片|演示文稿|ppt文件"
+    r")",
+    re.I,
+)
+
+
+def _office_file_skill_context(
+    message: str,
+    *,
+    has_attachments: bool = False,
+    forced_skill_content: str = "",
+) -> bool:
+    """是否具备加载办公文件类 Skill 的会话上下文。"""
+    if has_attachments or (forced_skill_content or "").strip():
+        return True
+    return bool(_OFFICE_FILE_SKILL_SIGNAL_RE.search(message or ""))
+
+
 def _describe_skill_packs(
     packs: list[SkillPackState],
     message: str = "",
     *,
     forced_skill_content: str = "",
+    has_attachments: bool = False,
 ) -> str:
     """DSH L1：仅发布 name + 截断 description；正文须经 builtin.skill 加载。
 
-    message 仅用于把与当前问题相关的包排在目录前面，不决定是否披露正文。
+    message 用于相关包排序；办公文件类包默认不进目录，除非附件/slash/文件信号。
     forced_skill_content：用户 /name 直注（与目录分离）。
     """
     from oa_agent.skills.service import OA_SKILL_PERSIST_PROMPT, catalog_entries_for_model
@@ -602,6 +635,9 @@ def _describe_skill_packs(
     parts: list[str] = []
     if packs:
         msg = (message or "").lower()
+        allow_office = _office_file_skill_context(
+            message, has_attachments=has_attachments, forced_skill_content=forced_skill_content,
+        )
 
         def _relevance(entry: dict[str, str]) -> int:
             score = 0
@@ -612,19 +648,22 @@ def _describe_skill_packs(
             for tok in re.findall(r"[a-zA-Z\u4e00-\u9fff]{2,}", desc)[:12]:
                 if tok in msg:
                     score += 1
-            for hint in ("pdf", "xlsx", "docx", "pptx", "excel", "word", "表格", "文档"):
+            for hint in ("pdf", "xlsx", "docx", "pptx", "excel", "word"):
                 if hint in msg and hint in name:
                     score += 20
             return score
 
         entries = catalog_entries_for_model(packs)
+        if not allow_office:
+            entries = [e for e in entries if (e.get("name") or "") not in _OFFICE_FILE_SKILL_NAMES]
         if entries:
             entries = sorted(entries, key=_relevance, reverse=True)
             lines = [
                 "## Available skills（会话目录，仅摘要）",
-                "Load all applicable skills with builtin.skill before acting. "
-                "This catalog contains summaries only; do not infer or follow a skill's "
-                "instructions from the summary alone.",
+                "Only call builtin.skill when the employee needs that pack's file/script capability "
+                "and the pack is listed below. For ordinary Q&A or in-chat Markdown charts/tables, "
+                "use action chat without loading office skills. "
+                "This catalog contains summaries only; do not treat a summary as step-by-step instructions.",
                 "",
                 "<available_skills>",
             ]
@@ -848,8 +887,22 @@ def _inline_export_body(message: str) -> str | None:
     return body or None
 
 
+def _employee_message_text(message: str) -> str:
+    """去掉页面快照块，只保留员工可见原文（避免页上的「导出」按钮触发导出规则）。"""
+    text = message or ""
+    start = text.find(_PAGE_SNAPSHOT_START)
+    if start < 0:
+        return text
+    end = text.find(_PAGE_SNAPSHOT_END, start)
+    if end >= 0:
+        text = f"{text[:start]}{text[end + len(_PAGE_SNAPSHOT_END):]}"
+    else:
+        text = text[:start]
+    return text.strip()
+
+
 def _wants_export(message: str) -> bool:
-    return bool(_EXPORT_RE.search(message or ""))
+    return bool(_EXPORT_RE.search(_employee_message_text(message)))
 
 
 def _named_export_args(content, message: str, *, title: str | None = None) -> dict:
@@ -1041,6 +1094,7 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
                    bundle_text: str | None = None,
                    attachment_text: str | None = None) -> dict:
     """员工要导出时调用 builtin.export。自动汇总可用来源，尽量不落到「无可导出」。"""
+    message = _employee_message_text(message)
     if EXPORT_TOOL not in tools or not _wants_export(message):
         return parsed
     if parsed.get("intent") in (MEMORY_WRITE, MEMORY_FORGET):
@@ -1170,6 +1224,7 @@ def _ensure_export_content(
     attachment_text: str | None,
 ) -> dict:
     """coerce 之后的最后兜底：仍缺 content 时再汇总回填，避免「无可导出」。"""
+    message = _employee_message_text(message)
     if not _wants_export(message):
         return parsed
     if parsed.get("intent") == ASK and parsed.get("tool") == EXPORT_TOOL:
@@ -1257,14 +1312,16 @@ class _CannotViewImages(Exception):
 def _attachment_system(ctx: RunContext, *, message: str = "") -> str:
     names = "、".join(ctx.tools()) or "（无）"
     packs_block = _describe_skill_packs(
-        ctx.skill_packs or [], message, forced_skill_content=ctx.forced_skill_content or "",
+        ctx.skill_packs or [], message,
+        forced_skill_content=ctx.forced_skill_content or "",
+        has_attachments=True,
     )
     pack_hint = ""
     if ctx.skill_packs:
         pack_names = "、".join(p.name for p in ctx.skill_packs[:20])
         pack_hint = (
             f"\n当前启用的 Skill 包：{pack_names}。"
-            "附件围栏中若已抽出正文，可直接作输入；任务匹配某 Skill 时先 builtin.skill 加载全文，"
+            "附件围栏中若已抽出正文，可直接作输入；仅当需要目录中某包的文件/脚本能力时再 builtin.skill 加载全文，"
             "再按正文决定是否 skill_read / skill_exec；不要从目录摘要推断步骤。\n"
         )
     return (
@@ -1839,6 +1896,20 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
     out = {**reset, **keep_react, **parsed, **extra}
     out["meta_continue"] = False
     out["meta_state"] = {}
+    # ReAct 中途（已有 observation）若模型输出无效落到 HELP：禁止甩能力菜单，改为可重试的 chat
+    if (
+        out.get("intent") == HELP
+        and (keep_react.get("recent_observation_ids") or [])
+        and chat_enabled(ctx.config)
+    ):
+        out["intent"] = CHAT
+        out["tool"] = None
+        out["params"] = {}
+        out["chat_reply"] = (
+            "这一步没能整理出可用回答。你可以换个说法重试；"
+            "若只是要在对话里看图表/表格，直接说明即可，不必导出文件。"
+        )
+        out["intent_source"] = out.get("intent_source") or "rules"
     # 最终回答/追问：写 finish_reason，结束 ReAct 环
     if out.get("intent") == CHAT and (out.get("chat_reply") or "").strip():
         out["finish_reason"] = FINISH_ANSWER
@@ -1930,6 +2001,7 @@ def _understand(state: TravelState, ctx: RunContext, tools: dict) -> dict:
             ctx.skill_packs or [],
             message,
             forced_skill_content=ctx.forced_skill_content or "",
+            has_attachments=bool(state.get("attachment_ids")),
         )
         skills_block = (tools_block + ("\n" + packs_block if packs_block else "")).strip() or NO_TOOLS
         fmt = {
