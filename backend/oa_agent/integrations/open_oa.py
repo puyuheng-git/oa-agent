@@ -178,15 +178,33 @@ class OpenOaClient:
         return httpx.Client(base_url=self.base_url, timeout=timeout or self.timeout, transport=self._transport)
 
     def _send(self, method: str, path: str, *, timeout: float | None = None, **kw) -> tuple[httpx.Response, int]:
+        from oa_agent.observability.upstream_trace import emit_upstream_http
+
         started = time.perf_counter()
+        to = timeout if timeout is not None else self.timeout
         try:
             with self._client(timeout) as client:
                 resp = client.request(method, path, **kw)
         except httpx.TimeoutException as exc:
+            ms = int((time.perf_counter() - started) * 1000)
+            emit_upstream_http(
+                method=method, path=path, duration_ms=ms, error_code="UPSTREAM_TIMEOUT",
+                error_summary=type(exc).__name__, timeout_seconds=float(to or 0),
+            )
             raise OpenOaError("UPSTREAM_TIMEOUT", f"open-oa 超时：{type(exc).__name__}") from exc
         except httpx.HTTPError as exc:
+            ms = int((time.perf_counter() - started) * 1000)
+            emit_upstream_http(
+                method=method, path=path, duration_ms=ms, error_code="UPSTREAM_UNAVAILABLE",
+                error_summary=f"{type(exc).__name__}: {exc}", timeout_seconds=float(to or 0),
+            )
             raise OpenOaError("UPSTREAM_UNAVAILABLE", f"open-oa 不可用：{type(exc).__name__}: {exc}") from exc
-        return resp, int((time.perf_counter() - started) * 1000)
+        ms = int((time.perf_counter() - started) * 1000)
+        emit_upstream_http(
+            method=method, path=path, duration_ms=ms, http_status=resp.status_code,
+            timeout_seconds=float(to or 0),
+        )
+        return resp, ms
 
     def _unwrap(self, resp: httpx.Response) -> tuple[object, str]:
         from oa_agent.connectors.base import ConnectorError

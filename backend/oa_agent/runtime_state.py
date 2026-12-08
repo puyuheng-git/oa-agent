@@ -26,7 +26,9 @@ from oa_agent.db.migrate import revision_status, upgrade_head
 from oa_agent.kv import KVManager, assert_production_kv
 from oa_agent.observability.audit import AuditService
 from oa_agent.observability.redact import redact
+from oa_agent.runtime.bus import build_queue_and_stream
 from oa_agent.runtime.engine import AgentEngine
+from oa_agent.runtime.roles import current_role, runs_wecom, runs_worker_loop
 from oa_agent.settings import AppSettings
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,9 @@ class AppRuntime:
         self.install_lock = threading.Lock()
         self.engine: AgentEngine | None = None
         self.wecom = None   # 企业微信长连接渠道（正常模式启动）
+        self.run_queue = None
+        self.run_stream = None
+        self.run_worker = None
         self.last_good_settings: dict[str, dict] = {}
         self.stats_cache: dict[tuple, tuple[float, dict]] = {}
 
@@ -72,15 +77,26 @@ class AppRuntime:
         self._ensure_migrated()
         self.reload_redis()
         assert_production_kv(self.kv.current, self.settings)
+        role = current_role()
+        log.info("进程角色 OA_AGENT_ROLE=%s", role.value)
         self.engine = AgentEngine(self.settings, self.session, self.tenant_id, self._run_timeout,
                                   self._retention_days, self.setting)
         self.engine.progress_kv = self.kv
         self.engine.start()
         self._start_sheet_index_worker()
-        from oa_agent.channels.wecom import WeComChannel  # 依赖 chat.service，延迟导入避免循环
+        self.run_queue, self.run_stream = build_queue_and_stream(self.kv)
+        if runs_worker_loop(role):
+            self._start_run_worker()
+        else:
+            self.run_worker = None
+        # 企微仅 wecom/all 启动；api/worker 进程不抢 Bot 长连接
+        if runs_wecom(role):
+            from oa_agent.channels.wecom import WeComChannel  # 依赖 chat.service，延迟导入避免循环
 
-        self.wecom = WeComChannel(self)
-        self.wecom.start()
+            self.wecom = WeComChannel(self)
+            self.wecom.start()
+        else:
+            self.wecom = None
 
     def _start_sheet_index_worker(self) -> None:
         from oa_agent.chat.sheet_index_worker import SheetIndexWorker, bind_sheet_index_worker
@@ -95,6 +111,22 @@ class AppRuntime:
         worker.start()
         bind_sheet_index_worker(worker)
         self.sheet_index_worker = worker
+
+    def _start_run_worker(self) -> None:
+        from oa_agent.chat import service as chat_service
+        from oa_agent.runtime.worker import RunWorker
+
+        worker = RunWorker(
+            self.run_queue,
+            self.run_stream,
+            self.kv.current,
+            execute=lambda run_id, meta: chat_service.execute_run(self, run_id, meta),
+            max_concurrent=lambda: int(self.setting("runtime", "max_concurrent_runs")),
+            slot_ttl=lambda: max(60, int(self.setting("runtime", "run_timeout_seconds")) * 2),
+        )
+        worker.start()
+        self.run_worker = worker
+        log.info("RunWorker 已启动（OA_AGENT_ROLE=%s）", current_role().value)
 
     def _ensure_migrated(self) -> None:
         """升级代码后直接启动 uvicorn（未走启动脚本）时补跑迁移；迁移只新增表/列。失败时 readyz 报告 migration_pending。"""
@@ -148,6 +180,12 @@ class AppRuntime:
         return self._sessionmaker()
 
     def shutdown(self) -> None:
+        run_worker = getattr(self, "run_worker", None)
+        if run_worker is not None:
+            try:
+                run_worker.stop()
+            except Exception:  # noqa: BLE001
+                log.warning("关闭 RunWorker 失败", exc_info=True)
         mcp_client = getattr(self, "mcp_client", None)  # 出站 MCP 会话池（惰性创建，见 executor.mcp_runtime）
         if mcp_client is not None and hasattr(mcp_client, "close"):
             try:

@@ -759,11 +759,38 @@ def _sse(event: str, data: dict) -> str:
 def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depends(chat_auth)):
     """与 /messages 相同，但以 SSE 返回：delta 事件为回复正文的新增片段，done 事件为完整结果（与 /messages 响应同形）。
     校验失败（限流、重复、过长）仍以普通 JSON 错误返回。员工中途断开不影响运行，结果可按 run_id 查询。"""
+    from oa_agent.chat import service as chat_service
+    from oa_agent.runtime.run_stream import subscribe
+
     rt = get_runtime(request)
     guard_message(rt, auth.session, body.message, body.client_msg_id, body.attachment_ids)
-    events: queue.Queue = queue.Queue()
     session, correlation_id = auth.session, request.state.request_id
     key = chat_launch.session_key(auth.ticket)
+
+    # 队列模式：入队后订阅跨进程事件流（不再在 API 线程内跑 graph）
+    if chat_service._queue_enabled(rt):
+        try:
+            info = chat_service.enqueue_run(
+                rt, session, body.message.strip(), correlation_id, session_key=key,
+                attachment_ids=body.attachment_ids,
+            )
+        except AppError as exc:
+            raise
+        run_id = info["run_id"]
+
+        def stream_queued():
+            for event, data in subscribe(rt.run_stream, run_id, heartbeat_sec=SSE_HEARTBEAT):
+                if event == "":
+                    yield ": ping\n\n"
+                    continue
+                yield _sse(event, data if data is not None else {})
+                if _sse_terminal(event):
+                    return
+
+        return StreamingResponse(stream_queued(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    events: queue.Queue = queue.Queue()
 
     def work() -> None:
         try:

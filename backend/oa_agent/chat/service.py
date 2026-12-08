@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Callable
@@ -55,8 +56,8 @@ from oa_agent.runtime.multi_agent import DomainSpec
 from oa_agent.runtime.subagents.registry import SubAgentRegistry
 from oa_agent.runtime.releases import Release, ReleaseError
 from oa_agent.runtime.run_service import (
-    CANCEL_REQUESTED, CANCELLED, FAILED, RUNNING, SUCCEEDED, TERMINAL, WAITING_CONFIRMATION, WAITING_HUMAN,
-    WAITING_INPUT, StaleState,
+    CANCEL_REQUESTED, CANCELLED, FAILED, QUEUED, RUNNING, SUCCEEDED, TERMINAL, WAITING_CONFIRMATION,
+    WAITING_HUMAN, WAITING_INPUT, StaleState,
 )
 from oa_agent.executor.tool_routing import FALLBACK_RULE_TOOLS
 from oa_agent.runtime_state import AppRuntime
@@ -335,9 +336,15 @@ def _reply_key(run_id: str) -> str:
 
 
 def remember_run(rt: AppRuntime, run_id: str, *, session_key: str, oa: str, thread_id: str, channel: str,
-                 message: str) -> None:
-    rt.kv.current.set(_ctx_key(run_id), json.dumps({"session_key": session_key, "oa": oa, "thread_id": thread_id,
-                                                    "channel": channel, "message": message}),
+                 message: str, attachment_ids: list[str] | None = None,
+                 correlation_id: str = "", parent_run_id: str | None = None,
+                 operator: str | None = None) -> None:
+    payload = {
+        "session_key": session_key, "oa": oa, "thread_id": thread_id, "channel": channel,
+        "message": message, "attachment_ids": list(attachment_ids or []),
+        "correlation_id": correlation_id or "", "parent_run_id": parent_run_id, "operator": operator,
+    }
+    rt.kv.current.set(_ctx_key(run_id), json.dumps(payload, ensure_ascii=False),
                       int(setting(rt, "chat", "run_context_ttl_hours")) * 3600)
 
 
@@ -475,11 +482,163 @@ def _supersede_waiting(rt: AppRuntime, session: ChatSession) -> None:
         log.exception("作废等待中的旧运行失败：thread=%s", session.thread_id)
 
 
+def _queue_enabled(rt: AppRuntime) -> bool:
+    """多实例角色或已挂 RunWorker 时走入队；裸单测（无 bus）保持同步执行。"""
+    if getattr(rt, "run_queue", None) is None or getattr(rt, "run_stream", None) is None:
+        return False
+    from oa_agent.runtime.roles import AgentRole, current_role
+
+    role = current_role()
+    if role in (AgentRole.API, AgentRole.WORKER, AgentRole.WECOM):
+        return True
+    return getattr(rt, "run_worker", None) is not None
+
+
+def enqueue_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str, *, session_key: str,
+                run_id: str | None = None, parent_run_id: str | None = None, operator: str | None = None,
+                attachment_ids: list[str] | None = None) -> dict:
+    """创建 queued run 并入 Redis/Memory 队列；不在此进程执行 graph。"""
+    from oa_agent.runtime.run_queue import enqueue, queue_position
+    from oa_agent.runtime.run_stream import publish
+
+    engine = rt.engine
+    release = current_release(rt)
+    domains = multi_agent.domains_from_config(release.config)
+    domain = multi_agent.pick_domain(message, domains)
+    rec = RunRecorder(run_id=run_id or new_run_id(), thread_id=session.thread_id, oa=session.oa,
+                      correlation_id=correlation_id, sink=engine.sink)
+    attach_progress(rt, rec, None)
+    tracked = engine.runs.start(
+        rec, channel=session.channel, agent_id=travel_query.AGENT_ID,
+        workflow_id=travel_query.WORKFLOW_ID, workflow_version=travel_query.WORKFLOW_VERSION,
+        business_type=travel_query.BUSINESS_TYPE, config_release_id=release.release_id,
+        parent_run_id=parent_run_id, message=message, promote_running=False,
+    )
+    rec.event("route_decision", status=QUEUED, metadata={
+        "domain": domain.name,
+        "rule": "keyword" if domain.name != multi_agent.GENERAL_DOMAIN else "default_general",
+        "clarify": False,
+    })
+    attachment_data = _attachment_message_data(rt, attachment_ids or [])
+    if attachment_ids:
+        _stamp_upload_run_ids(rt, file_ids=attachment_ids, run_id=rec.run_id, oa=session.oa,
+                              thread_id=session.thread_id)
+    conversation.record_user(
+        rt.session, rec, session.channel, message,
+        data={"attachments": attachment_data} if attachment_data else None,
+    )
+    try:
+        with rt.session() as db, db.begin():
+            threads.touch_on_user_message(
+                db, thread_id=session.thread_id, oa=session.oa,
+                channel=session.channel or "", user_text=message,
+            )
+    except AppError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("更新线程元数据失败：thread=%s", session.thread_id)
+    if operator:
+        rec.event("operator_retry", status=QUEUED, operator_id=operator, metadata={"parent_run_id": parent_run_id})
+    if session_key:
+        try:
+            remember_run(
+                rt, rec.run_id, session_key=session_key, oa=session.oa, thread_id=session.thread_id,
+                channel=session.channel, message=message, attachment_ids=attachment_ids,
+                correlation_id=correlation_id, parent_run_id=parent_run_id, operator=operator,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("保存运行上下文失败：%s", rec.run_id)
+    queue = rt.run_queue
+    stream = rt.run_stream
+    enqueue(queue, rec.run_id, {"channel": session.channel or "web"})
+    pos = queue_position(queue, rec.run_id) or 1
+    publish(stream, rec.run_id, "progress", {
+        "phase": "queued", "progress": 5, "current_label": "任务排队中…",
+        "queue_position": pos,
+    })
+    return {"run_id": rec.run_id, "tracked": tracked, "queue_position": pos}
+
+
+def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
+    """Worker：从上下文恢复会话并执行 graph；delta/progress 写入 run_stream。"""
+    from oa_agent.runtime.run_stream import publish
+    engine = rt.engine
+    stream = rt.run_stream
+    with rt.session() as db:
+        run = db.scalar(sa.select(Run).where(Run.run_id == run_id, Run.tenant_id == rt.tenant_id))
+    if run is None:
+        raise AppError(404, "RUN_NOT_FOUND", "运行不存在")
+    session, ctx, reason = employee_session(rt, run)
+    if session is None or ctx is None:
+        publish(stream, run_id, "error", {"code": "SESSION_EXPIRED", "message": reason or "会话不可用"})
+        raise AppError(401, "SESSION_EXPIRED", reason or "会话不可用")
+    message = str(ctx.get("message") or "")
+    attachment_ids = list(ctx.get("attachment_ids") or [])
+    correlation_id = str(ctx.get("correlation_id") or run_id)
+    release = current_release(rt)
+    domains = multi_agent.domains_from_config(release.config)
+    domain = multi_agent.pick_domain(message, domains)
+    rec = RunRecorder(
+        run_id=run_id, thread_id=run.thread_id, oa=run.oa,
+        correlation_id=correlation_id, sink=engine.sink,
+    )
+    rec.started_at = run.started_at
+    rec.snapshot = {"run_status": run.run_status}
+
+    def on_delta(piece: str) -> None:
+        publish(stream, run_id, "delta", {"text": piece})
+
+    def on_progress(snap: dict) -> None:
+        publish(stream, run_id, "progress", snap)
+
+    attach_progress(rt, rec, on_progress)
+    try:
+        if run.run_status == QUEUED:
+            engine.runs.transition(run_id, QUEUED, RUNNING)
+    except StaleState:
+        log.warning("run %s 状态已非 queued，继续尝试执行", run_id)
+    tracked = True
+    return _drive(
+        rt, rec, session, release.config, tracked,
+        lambda c: engine.invoke(c, message, session.thread_id, attachment_ids=attachment_ids),
+        check=True, on_delta=on_delta, domain=domain, message=message,
+    )
+
+
+def _wait_run_result(rt: AppRuntime, run_id: str, *, timeout_sec: float = 600.0) -> dict:
+    from oa_agent.runtime.run_stream import subscribe
+
+    deadline = time.time() + timeout_sec
+    for event, data in subscribe(rt.run_stream, run_id, heartbeat_sec=15):
+        if time.time() > deadline:
+            break
+        if event == "done" and isinstance(data, dict):
+            return data
+        if event == "error" and isinstance(data, dict):
+            return {
+                "run_id": run_id, "status": "failed",
+                "reply": {"type": "error", "content": data.get("message") or "处理失败",
+                          "data": None, "error_code": data.get("code") or "INTERNAL_ERROR"},
+                "observability": "degraded",
+            }
+    cached = load_reply(rt, run_id)
+    if cached is not None:
+        return {"run_id": run_id, "status": "succeeded", "reply": cached, "observability": "ok"}
+    raise AppError(504, "RUN_TIMEOUT", "等待运行结果超时")
+
+
 def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str, *, session_key: str,
               run_id: str | None = None, parent_run_id: str | None = None, operator: str | None = None,
               on_delta: Callable[[str], None] | None = None,
               on_progress: Callable[[dict], None] | None = None,
               attachment_ids: list[str] | None = None) -> dict:
+    if _queue_enabled(rt):
+        info = enqueue_run(
+            rt, session, message, correlation_id, session_key=session_key, run_id=run_id,
+            parent_run_id=parent_run_id, operator=operator, attachment_ids=attachment_ids,
+        )
+        return _wait_run_result(rt, info["run_id"])
+
     engine = rt.engine
     release = current_release(rt)
     domains = multi_agent.domains_from_config(release.config)
@@ -526,7 +685,8 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
     if session_key:
         try:
             remember_run(rt, rec.run_id, session_key=session_key, oa=session.oa, thread_id=session.thread_id,
-                         channel=session.channel, message=message)
+                         channel=session.channel, message=message, attachment_ids=attachment_ids,
+                         correlation_id=correlation_id, parent_run_id=parent_run_id, operator=operator)
         except Exception:  # noqa: BLE001 —"只影响之后能否恢"重试，不影响本次对话
             log.exception("保存运行上下文失败：%s", rec.run_id)
     return _drive(rt, rec, session, release.config, tracked,

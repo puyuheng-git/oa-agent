@@ -16,9 +16,19 @@ import { arcPath, statusRings, trendOption } from '../charts'
 import TechChart from '../components/TechChart.vue'
 import CountUp from '../components/CountUp.vue'
 
+type UpstreamStats = {
+  total: number
+  error_count: number
+  error_rate: number
+  duration_ms: { samples: number; p50: number | null; p95: number | null; p95_insufficient: boolean }
+  slowest_paths: { path: string; p95_ms: number | null; samples: number; avg_ms: number }[]
+  error_paths: { path: string; count: number }[]
+}
+
 const router = useRouter()
 const preset = ref<RangePreset>('24h')
 const stats = ref<RunStats | null>(null)
+const upstream = ref<UpstreamStats | null>(null)
 const failed = ref(false)
 const loading = ref(false)
 let range = rangeParams(preset.value)
@@ -28,7 +38,12 @@ async function load() {
   loading.value = true
   range = rangeParams(preset.value)
   try {
-    stats.value = await http.get<RunStats>('/v1/admin/runs/stats', range)
+    const [runStats, upStats] = await Promise.all([
+      http.get<RunStats>('/v1/admin/runs/stats', range),
+      http.get<UpstreamStats>('/v1/admin/upstream/stats', range).catch(() => null),
+    ])
+    stats.value = runStats
+    upstream.value = upStats
     failed.value = false
   } catch {
     failed.value = true
@@ -264,6 +279,45 @@ onBeforeUnmount(() => {
               <div class="token-val muted">{{ NO_DATA }}</div>
               <div class="ro-sub">范围内没有提供方返回的用量记录</div>
             </template>
+          </section>
+
+          <section class="upstream-hud" style="--i: 6">
+            <div class="hud-label soft"><i />上游 HTTP<em>UPSTREAM</em></div>
+            <template v-if="upstream && upstream.total > 0">
+              <div class="up-grid">
+                <div class="up-cell">
+                  <em>CALLS</em>
+                  <b class="tech-num"><CountUp :value="upstream.total" /></b>
+                </div>
+                <div class="up-cell" :class="{ bad: upstream.error_rate >= 0.05 }">
+                  <em>ERR%</em>
+                  <b class="tech-num">{{ (upstream.error_rate * 100).toFixed(1) }}%</b>
+                </div>
+                <div class="up-cell">
+                  <em>P50</em>
+                  <b class="tech-num">{{ upstream.duration_ms.p50 ?? '—' }}<small v-if="upstream.duration_ms.p50 != null">ms</small></b>
+                </div>
+                <div class="up-cell">
+                  <em>P95</em>
+                  <b class="tech-num">{{ upstream.duration_ms.p95_insufficient ? '样本不足' : (upstream.duration_ms.p95 ?? '—') }}<small v-if="!upstream.duration_ms.p95_insufficient && upstream.duration_ms.p95 != null">ms</small></b>
+                </div>
+              </div>
+              <div v-if="upstream.slowest_paths.length" class="up-list">
+                <div class="up-list-cap">最慢 path</div>
+                <div v-for="row in upstream.slowest_paths.slice(0, 3)" :key="row.path" class="up-row tech-num">
+                  <span class="up-path" :title="row.path">{{ row.path }}</span>
+                  <span>{{ row.avg_ms }}ms</span>
+                </div>
+              </div>
+              <div v-if="upstream.error_paths.length" class="up-list">
+                <div class="up-list-cap">错误 path</div>
+                <div v-for="row in upstream.error_paths.slice(0, 3)" :key="'e-' + row.path" class="up-row tech-num">
+                  <span class="up-path" :title="row.path">{{ row.path }}</span>
+                  <span class="bad">×{{ row.count }}</span>
+                </div>
+              </div>
+            </template>
+            <div v-else class="ro-sub">{{ NO_DATA }} · 尚无 upstream_http 事件</div>
           </section>
         </div>
       </template>
@@ -829,6 +883,67 @@ onBeforeUnmount(() => {
 .token-compact {
   margin-top: 2px;
   padding-top: 0;
+}
+.upstream-hud {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(34, 211, 238, 0.12);
+}
+.up-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 12px;
+  margin-top: 6px;
+}
+.up-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.up-cell em {
+  font-style: normal;
+  font-family: var(--tech-mono);
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  color: rgba(34, 211, 238, 0.5);
+}
+.up-cell b {
+  font-size: 15px;
+  color: #ecfeff;
+}
+.up-cell b small {
+  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--tech-text-3);
+}
+.up-cell.bad b {
+  color: #fca5a5;
+}
+.up-list {
+  margin-top: 8px;
+}
+.up-list-cap {
+  font-size: 10px;
+  color: var(--tech-text-3);
+  margin-bottom: 4px;
+}
+.up-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  padding: 2px 0;
+  color: rgba(236, 254, 255, 0.85);
+}
+.up-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 70%;
+}
+.up-row .bad {
+  color: #fca5a5;
 }
 .ro-label {
   font-size: 11px;

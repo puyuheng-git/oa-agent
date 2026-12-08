@@ -1,4 +1,4 @@
-"""Checkpointer：默认 SQLite；可通过环境变量切换 Postgres（未配置或失败时回退 SQLite）。"""
+"""Checkpointer：默认 SQLite；多实例角色强制 Postgres，禁止静默回落。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ from typing import Callable
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from oa_agent.observability.events import RunRecorder
+from oa_agent.runtime.roles import current_role, is_multi_instance_role
 
 log = logging.getLogger(__name__)
 
 CHECKPOINT_BACKEND_ENV = "OA_AGENT_CHECKPOINT_BACKEND"
 CHECKPOINT_URL_ENV = "OA_AGENT_CHECKPOINT_URL"
+ROLE_HINT = "api|worker|wecom"
 
 
 class ObservedSqliteSaver(SqliteSaver):
@@ -44,19 +46,42 @@ def _open_postgres(url: str, recorder_for: Callable[[str | None], RunRecorder | 
     try:
         from langgraph.checkpoint.postgres import PostgresSaver  # type: ignore[import-untyped]
     except ImportError as exc:
-        raise ImportError("未安装 Postgres checkpointer 依赖") from exc
+        raise ImportError(
+            "未安装 Postgres checkpointer 依赖：请安装 langgraph-checkpoint-postgres"
+        ) from exc
     saver = PostgresSaver.from_conn_string(url)
     saver.setup()
+    # PostgresSaver 无 conn 属性；Observed 包装仅针对 sqlite。recorder 钩子后续可补。
+    _ = recorder_for
     return saver
 
 
 def open_checkpointer(path: Path, recorder_for: Callable[[str | None], RunRecorder | None]):
     backend = (os.environ.get(CHECKPOINT_BACKEND_ENV) or "sqlite").strip().lower()
+    url = (os.environ.get(CHECKPOINT_URL_ENV) or "").strip()
+    require_pg = is_multi_instance_role(current_role())
+
+    if require_pg:
+        if backend != "postgres":
+            raise RuntimeError(
+                f"多实例角色（{ROLE_HINT}）要求 {CHECKPOINT_BACKEND_ENV}=postgres，当前为 {backend!r}"
+            )
+        if not url:
+            raise RuntimeError(
+                f"多实例角色要求设置 {CHECKPOINT_URL_ENV}（Postgres 连接串），禁止回落 SQLite"
+            )
+        try:
+            log.info("使用 Postgres checkpointer（多实例强制）")
+            return _open_postgres(url, recorder_for)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Postgres checkpointer 不可用，多实例禁止回落 SQLite：{type(exc).__name__}: {exc}"
+            ) from exc
+
     if backend == "postgres":
-        url = (os.environ.get(CHECKPOINT_URL_ENV) or "").strip()
         if not url:
             log.warning(
-                "%s=postgres 但未设置 %s，回退 SQLite",
+                "%s=postgres 但未设置 %s，回退 SQLite（仅 OA_AGENT_ROLE=all）",
                 CHECKPOINT_BACKEND_ENV,
                 CHECKPOINT_URL_ENV,
             )
@@ -64,7 +89,7 @@ def open_checkpointer(path: Path, recorder_for: Callable[[str | None], RunRecord
             try:
                 log.info("使用 Postgres checkpointer")
                 return _open_postgres(url, recorder_for)
-            except Exception as exc:  # noqa: BLE001 —— 连接/依赖失败时回退
+            except Exception as exc:  # noqa: BLE001 —— 单进程模式允许回退
                 log.warning(
                     "Postgres checkpointer 不可用（%s），回退 SQLite：%s",
                     type(exc).__name__,

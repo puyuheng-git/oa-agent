@@ -341,6 +341,10 @@ GROUPS: dict[str, GroupDef] = {
                 FieldDef("chat_rate_limit_per_min", "每员工每分钟消息上限", "int", 30,
                          "单个员工每分钟最多发送的消息数，超出提示「发送太频繁」，防止刷接口和模型费用失控。",
                          min=1, max=10000, unit="条"),
+                FieldDef("max_concurrent_runs", "集群同时执行上限", "int", 120,
+                         "Worker 池同时执行的 run 上限（Redis 信号量）。用于高峰 50–100 对话时留余量；"
+                         "超出后新任务排队并提示位置，避免拖垮上游 API 与 LLM。",
+                         min=1, max=2000, unit="个"),
                 FieldDef("intervention_expire_minutes", "人工介入任务有效期（分钟）", "int", 30,
                          "超时未处理的介入任务过期，对应运行标记为 failed(INTERVENTION_EXPIRED)",
                          min=5, max=1440, unit="分钟"),

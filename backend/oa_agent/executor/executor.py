@@ -764,48 +764,51 @@ class ToolExecutor:
                   metadata={"path": spec.path, "upstream": spec.upstream, "connector_id": connector_id,
                             **({"dropped_fields": dropped} if dropped else {})})
         started = time.perf_counter()
-        try:
-            method = (spec.method or "GET").upper()
-            query, body, content_type = build_wired_request(spec, clean, identity)
-            from oa_agent.executor.param_wire import normalize_request_charset
+        from oa_agent.observability.upstream_trace import bind_upstream
 
-            charset = normalize_request_charset(spec.request_charset, content_type)
-            connector, client = self._resolve_client(spec.upstream)
-            if connector is None and client is None:
-                raise ToolError("UPSTREAM_NOT_CONFIGURED", f"未配置 open-oa 地址：{spec.upstream}")
-            # OA upstreams 目录 peer 共享 mint 员工票；其它 connector（如 raw_json demo）须显式凭证
-            share_office = client is not None or bool(
-                getattr(connector, "shares_employee_token", False)
-            )
-            auth = authorization_for(identity, connector_id, allow_office_fallback=share_office)
-            form_body = None
-            json_body = None
-            if method == "POST":
-                if (content_type or "").startswith("application/x-www-form-urlencoded"):
-                    form_body = body or {}
+        try:
+            with bind_upstream(rec, tool_name=name, connector=connector_id):
+                method = (spec.method or "GET").upper()
+                query, body, content_type = build_wired_request(spec, clean, identity)
+                from oa_agent.executor.param_wire import normalize_request_charset
+
+                charset = normalize_request_charset(spec.request_charset, content_type)
+                connector, client = self._resolve_client(spec.upstream)
+                if connector is None and client is None:
+                    raise ToolError("UPSTREAM_NOT_CONFIGURED", f"未配置 open-oa 地址：{spec.upstream}")
+                # OA upstreams 目录 peer 共享 mint 员工票；其它 connector（如 raw_json demo）须显式凭证
+                share_office = client is not None or bool(
+                    getattr(connector, "shares_employee_token", False)
+                )
+                auth = authorization_for(identity, connector_id, allow_office_fallback=share_office)
+                form_body = None
+                json_body = None
+                if method == "POST":
+                    if (content_type or "").startswith("application/x-www-form-urlencoded"):
+                        form_body = body or {}
+                    else:
+                        json_body = body or {}
+                if connector is not None:
+                    resp = connector.invoke(
+                        method,
+                        spec.path,
+                        params=query if query else None,
+                        json_body=json_body,
+                        form_body=form_body,
+                        authorization=auth,
+                        timeout=spec.timeout_seconds,
+                        request_charset=charset,
+                    )
+                elif method == "GET":
+                    resp = client.get(
+                        spec.path, query, auth, timeout=spec.timeout_seconds, request_charset=charset,
+                    )
                 else:
-                    json_body = body or {}
-            if connector is not None:
-                resp = connector.invoke(
-                    method,
-                    spec.path,
-                    params=query if query else None,
-                    json_body=json_body,
-                    form_body=form_body,
-                    authorization=auth,
-                    timeout=spec.timeout_seconds,
-                    request_charset=charset,
-                )
-            elif method == "GET":
-                resp = client.get(
-                    spec.path, query, auth, timeout=spec.timeout_seconds, request_charset=charset,
-                )
-            else:
-                resp = client.post(
-                    spec.path, body or {}, auth, timeout=spec.timeout_seconds,
-                    content_type=content_type, params=query or None, request_charset=charset,
-                )
-            result = compact(spec, resp.data, clean, self.remark_limit)
+                    resp = client.post(
+                        spec.path, body or {}, auth, timeout=spec.timeout_seconds,
+                        content_type=content_type, params=query or None, request_charset=charset,
+                    )
+                result = compact(spec, resp.data, clean, self.remark_limit)
         except (OfficeApiError, ConnectorError, ToolError) as exc:
             rec.event("tool_call_end", node_name=node_name, tool_name=name, tool_version=spec.version,
                       status="error", duration_ms=int((time.perf_counter() - started) * 1000),
