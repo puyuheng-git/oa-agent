@@ -36,6 +36,8 @@ def default_steps() -> list[dict]:
 def activity_kind(metadata: dict | None, tool_name: str | None = None) -> str:
     meta = metadata or {}
     kind = str(meta.get("kind") or "")
+    if kind in ("subagent",):
+        return "subagent"
     if kind in ("mcp",):
         return "mcp"
     if kind in ("open_oa_invoke", "oa_web_invoke"):
@@ -43,6 +45,8 @@ def activity_kind(metadata: dict | None, tool_name: str | None = None) -> str:
     builtin_id = str(meta.get("builtin_id") or tool_name or "")
     if kind == "builtin" and (builtin_id in _SKILL_BUILTIN_IDS or "skill" in builtin_id):
         return "skill"
+    if "subagent" in str(tool_name or "") or "subagent" in builtin_id:
+        return "subagent"
     return "tool"
 
 
@@ -227,6 +231,8 @@ class ProgressProjector:
                 self.current_label = "正在自我纠正…"
                 self.progress = max(self.progress, 20)
                 self._set_step("understand", "running")
+            elif et == "subagent_progress":
+                self._on_subagent_progress(event)
             return self.snapshot()
 
     def _set_step(self, step_id: str, status: str) -> None:
@@ -256,6 +262,40 @@ class ProgressProjector:
         if node in ("understand", "call_tool", "respond", "remember"):
             self._set_step(node, "failed" if status == "error" else "completed")
 
+    def _on_subagent_progress(self, event: dict) -> None:
+        meta = event.get("metadata_json") or event.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        label = str(meta.get("label") or "").strip() or "子 Agent 工作中…"
+        status = str(event.get("status") or "")
+        sid = str(meta.get("subagent_id") or "subagent")
+        key = f"subagent:{sid}"
+        act = self._activity_by_key.get(key)
+        if act is None:
+            act = {
+                "id": key,
+                "kind": "subagent",
+                "name": str(meta.get("subagent_type") or "subagent"),
+                "status": "running",
+                "summary": label,
+                "duration_ms": None,
+                "started_at": _iso_now(),
+                "finished_at": None,
+            }
+            self._activity_by_key[key] = act
+            self.activities.append(act)
+        else:
+            act["summary"] = label
+        if status in ("idle", "destroyed", "failed"):
+            act["status"] = "failed" if status == "failed" else "succeeded"
+            act["finished_at"] = _iso_now()
+        else:
+            act["status"] = "running"
+        self.phase = "calling_tools"
+        self.current_label = label
+        self.progress = max(self.progress, 40)
+        self._set_step("call_tool", "running")
+
     def _on_tool_start(self, event: dict) -> None:
         meta = event.get("metadata_json") or event.get("metadata") or {}
         name = event.get("tool_name") or "tool"
@@ -275,7 +315,9 @@ class ProgressProjector:
         self.activities.append(act)
         self.phase = "calling_tools"
         self._set_step("call_tool", "running")
-        label_kind = {"tool": "工具", "skill": "Skill", "mcp": "MCP", "oa_invoke": "OA"}.get(kind, "工具")
+        label_kind = {
+            "tool": "工具", "skill": "Skill", "mcp": "MCP", "oa_invoke": "OA", "subagent": "子 Agent",
+        }.get(kind, "工具")
         self.current_label = f"正在调用{label_kind}：{name}"
         self.progress = max(self.progress, 45)
 

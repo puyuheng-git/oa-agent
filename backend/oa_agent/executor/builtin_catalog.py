@@ -154,6 +154,21 @@ BUILTIN_CATALOG: list[BuiltinDef] = [
         how="校验 SKILL.md 后签发员工确认卡，确认后更新本人已有个人 Skill 包正文。",
         constraints=("仅更新本人 kind=user 包", "内容经 SKILL.md 校验", "须员工确认后落盘"),
     ),
+    BuiltinDef(
+        "sys.subagent_spawn", "创建并运行子 Agent", "medium", True,
+        how="主 Agent 派发：创建 run 内子 Agent（page/general），注入目标与材料后跑小循环，结论回 observation。",
+        constraints=("并行最多 2", "禁止嵌套", "general 仅只读工具", "写操作须交回主 Agent"),
+    ),
+    BuiltinDef(
+        "sys.subagent_message", "向已有子 Agent 续聊（保留上下文）", "medium", True,
+        how="按 subagent_id resume，追加消息后继续小循环；transcript 保留至 destroy 或 run 结束。",
+        constraints=("子 Agent 须未销毁", "并行运行上限 2"),
+    ),
+    BuiltinDef(
+        "sys.subagent_destroy", "销毁子 Agent 并释放其上下文", "low", True,
+        how="清空子 Agent transcript；后续 message 将失败。run 结束也会统一回收。",
+        constraints=("仅当前 run 内实例",),
+    ),
 ]
 
 
@@ -232,6 +247,19 @@ BUILTIN_MODEL_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
             "更新后的完整 SKILL.md；frontmatter name 须与参数 name 一致",
             required=True,
         ),
+    },
+    "sys.subagent_spawn": {
+        "type": _p("类型", "page 或 general", required=True, enum=("page", "general")),
+        "goal": _p("任务目标", "子 Agent 要完成的事", required=True),
+        "input": _p("材料", "页面快照、摘录或其它只读上下文"),
+        "label": _p("显示名", "任务检查器展示用，可选"),
+    },
+    "sys.subagent_message": {
+        "subagent_id": _p("子 Agent ID", "spawn 返回的 id", required=True),
+        "message": _p("续聊内容", required=True),
+    },
+    "sys.subagent_destroy": {
+        "subagent_id": _p("子 Agent ID", required=True),
     },
 }
 

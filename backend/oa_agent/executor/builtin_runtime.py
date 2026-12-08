@@ -171,7 +171,8 @@ class BuiltinRuntime:
     def __init__(self, *, tenant_id: str = "dscpa", session_factory: Callable[[], Any] | None = None,
                  data_dir: Path | str | None = None, kv: Any | None = None, vault: Any | None = None,
                  global_setting: Callable[[str, str], Any] | None = None,
-                 export_store: Callable[[], ExportStore] | None = None):
+                 export_store: Callable[[], ExportStore] | None = None,
+                 resolve_run_context: Callable[[str], Any] | None = None):
         self.tenant_id = tenant_id
         self.session_factory = session_factory
         self.data_dir = Path(data_dir) if data_dir is not None else None
@@ -179,6 +180,7 @@ class BuiltinRuntime:
         self.vault = vault
         self.global_setting = global_setting
         self._export_store_factory = export_store
+        self._resolve_run_context = resolve_run_context
         self._handlers: dict[str, Callable[[ToolSpec, dict, Identity], dict]] = {
             "sys.time": self._time, "sys.calc": self._calc, "sys.export": self._export,
             "sys.export_bundle": self._export_bundle, "sys.memory": self._memory,
@@ -191,6 +193,9 @@ class BuiltinRuntime:
             "sys.script": self._script,
             "sys.skill_create": self._skill_create,
             "sys.skill_update": self._skill_update,
+            "sys.subagent_spawn": self._subagent_spawn,
+            "sys.subagent_message": self._subagent_message,
+            "sys.subagent_destroy": self._subagent_destroy,
         }
 
     def call(self, spec: ToolSpec, args: dict, *, identity: Identity) -> dict:
@@ -559,6 +564,67 @@ class BuiltinRuntime:
 
     def _skill_update(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
         return self._skill_pack_propose(action="update", args=args, identity=identity)
+
+    def _require_run_context(self, identity: Identity):
+        run_id = _optional_text(getattr(identity, "run_id", None))
+        if not run_id:
+            raise _invalid("缺少运行上下文，无法操作子 Agent")
+        resolve = self._resolve_run_context
+        if resolve is None:
+            raise _not_available()
+        ctx = resolve(run_id)
+        if ctx is None:
+            raise _invalid("当前运行上下文不可用（子 Agent 仅在对话 run 内可用）")
+        return ctx
+
+    def _subagent_spawn(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.runtime.subagents.api import spawn_and_run
+
+        ctx = self._require_run_context(identity)
+        type_name = str(args.get("type") or "general").strip().lower()
+        goal = str(args.get("goal") or "").strip()
+        if not goal:
+            raise _invalid("缺少参数 goal")
+        material = str(args.get("input") or "")
+        label = str(args.get("label") or "").strip()
+        try:
+            out = spawn_and_run(
+                ctx,
+                type_name=type_name,
+                goal=goal,
+                input_material=material,
+                label=label,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise _invalid(str(exc)) from exc
+        return out
+
+    def _subagent_message(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.runtime.subagents.api import message_and_run
+
+        ctx = self._require_run_context(identity)
+        sid = str(args.get("subagent_id") or "").strip()
+        message = str(args.get("message") or "").strip()
+        if not sid:
+            raise _invalid("缺少参数 subagent_id")
+        if not message:
+            raise _invalid("缺少参数 message")
+        try:
+            return message_and_run(ctx, subagent_id=sid, message=message)
+        except (KeyError, RuntimeError, ValueError) as exc:
+            raise _invalid(str(exc)) from exc
+
+    def _subagent_destroy(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.runtime.subagents.api import destroy_subagent
+
+        ctx = self._require_run_context(identity)
+        sid = str(args.get("subagent_id") or "").strip()
+        if not sid:
+            raise _invalid("缺少参数 subagent_id")
+        try:
+            return destroy_subagent(ctx, subagent_id=sid)
+        except KeyError as exc:
+            raise _invalid(str(exc)) from exc
 
     def _skill_pack_propose(self, *, action: str, args: dict, identity: Identity) -> dict:
         """校验草稿并签发确认卡；确认前不写入个人 Skill 库。"""
@@ -1227,6 +1293,15 @@ def build_builtin_runtime(rt: Any) -> BuiltinRuntime:
     def export_store() -> ExportStore:
         return build_export_store(rt)
 
+    def resolve_run_context(run_id: str) -> Any | None:
+        engine = getattr(rt, "engine", None)
+        if engine is None:
+            return None
+        contexts = getattr(engine, "_contexts", None)
+        if not isinstance(contexts, dict):
+            return None
+        return contexts.get(run_id)
+
     return BuiltinRuntime(
         tenant_id=rt.tenant_id,
         session_factory=rt.session,
@@ -1235,5 +1310,6 @@ def build_builtin_runtime(rt: Any) -> BuiltinRuntime:
         vault=rt.vault,
         global_setting=rt.setting,
         export_store=export_store,
+        resolve_run_context=resolve_run_context,
     )
 

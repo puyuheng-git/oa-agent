@@ -241,6 +241,13 @@ class AgentEngine:
         try:
             return self.graph.invoke(graph_input, config)
         finally:
+            # run 结束销毁子 Agent，释放子上下文
+            try:
+                reg = getattr(ctx, "subagents", None)
+                if reg is not None and hasattr(reg, "destroy_all"):
+                    reg.destroy_all()
+            except Exception:  # noqa: BLE001
+                pass
             self._contexts.pop(run_id, None)
             self._cancel_requested.discard(run_id)
 
