@@ -37,7 +37,10 @@ def contract_for_spec(spec: Any | None) -> ToolContract:
         effect = "write"
         idempotent = False
         reconcile = "manual_review"
-    elif builtin_id in ("sys.skill", "sys.skill_read", "sys.time", "sys.calc", "sys.memory"):
+    elif builtin_id in (
+        "sys.skill", "sys.skill_read", "sys.time", "sys.calc", "sys.memory",
+        "sys.subagent_spawn", "sys.subagent_message", "sys.subagent_destroy",
+    ):
         effect = "read"
         idempotent = True
         reconcile = "none"

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Callable, TypedDict
+from typing import Any, Callable, TypedDict
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -145,6 +145,7 @@ DEFAULT_CONFIG: dict = {
     "max_observation_tokens": 24000,
     "max_execution_time": 300,
     "max_total_tokens": 200000,
+    "subagent_max_rounds": 4,       # 子 Agent 小循环轮次上限
 }
 
 SELECT_PROMPT = """你是 OA 助手的工具选择器。今天是 {today}（{weekday}）"
@@ -205,6 +206,7 @@ MEMORY_ACTIONS_PROMPT = """3. 员工明确要求你长期记住或忘记某事�
 CHAIN_PROMPT = """4. ReAct：根据 Tool observations 决定下一步；需要工具时输出 tool（可多 steps），得出结论时输出 chat。
 {{"action": "tool", "steps": [{{"tool": "工具A", "args": {{...}}}}, {{"tool": "工具B", "args": {{"参数": {{"$ref": "step1.list[0].字段"}}}}}}]}}
 - 同批 steps 可写 $ref（系统代取值）；批结束后结果会进入 observations，你下一轮能看见摘要。
+- 复杂多步调研可用 builtin.subagent_spawn（type=page|general）派生子 Agent，用 subagent_message 续聊（子上下文保留），完成后 subagent_destroy；子 Agent 只有只读工具，写操作仍由你执行。
 - 仅当员工需要某 Skill 包的文件/脚本能力，且该包出现在目录中时，才 builtin.skill 加载正文；对话内 Markdown 图表/表格/总结直接 chat，不要为「看起来像表格」去加载办公 Skill。
 - 不要把 Skill 说明书或工具原始 JSON 整段贴给员工；可自由用 Markdown 重组 observations 中的真实字段作答，勿编造未出现的值。
 - 同批最多 {max_steps} 步；一步能完成的不要拆。
@@ -315,6 +317,8 @@ class RunContext:
     recent_tool_names: list[str] = field(default_factory=list)  # 本线程最近用过的 Tool
     # 确定性意图→Tool 映射；None 时 tool_routing 使用 FALLBACK_RULE_TOOLS
     rule_tool_map: dict[str, str] | None = None
+    # 本 run 子 Agent 注册表（主 Agent 可 spawn/message/destroy）
+    subagents: Any = None
 
     def candidates(self, router: bool = False) -> list[tuple[object, ModelConfig]]:
         """understand/chat 调用的有序候选：优先 *_pairs，缺省退回单模型；router 无专用模型时回退主模型。"""
@@ -896,16 +900,9 @@ def _inline_export_body(message: str) -> str | None:
 
 def _employee_message_text(message: str) -> str:
     """去掉页面快照块，只保留员工可见原文（避免页上的「导出」按钮触发导出规则）。"""
-    text = message or ""
-    start = text.find(_PAGE_SNAPSHOT_START)
-    if start < 0:
-        return text
-    end = text.find(_PAGE_SNAPSHOT_END, start)
-    if end >= 0:
-        text = f"{text[:start]}{text[end + len(_PAGE_SNAPSHOT_END):]}"
-    else:
-        text = text[:start]
-    return text.strip()
+    from oa_agent.runtime.subagents.snapshot import employee_text_without_snapshot
+
+    return employee_text_without_snapshot(message)
 
 
 def _wants_export(message: str) -> bool:
@@ -1902,6 +1899,14 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
             mem_parts.append(obs_block)
     # meta Tick / 已有 observation：跳过附件决策环（避免反复 delegate），但仍注入附件正文
     skip_attach = bool(state.get("meta_continue") or state.get("recent_observation_ids"))
+    # 首轮：页面快照 → 页面子 Agent，结论注入主上下文（整页仍在子侧 transcript）
+    if not skip_attach and not getattr(ctx, "_page_subagent_done", False):
+        from oa_agent.runtime.subagents.api import maybe_auto_spawn_page
+
+        page_summary = maybe_auto_spawn_page(ctx, message)
+        ctx._page_subagent_done = True
+        if page_summary:
+            mem_parts.append("## 页面子 Agent 结论\n" + page_summary)
     guided = _attachment_prompt_only(ctx) if skip_attach else _guide_attachments(state, ctx)
     extra: dict = {}
     attachment_fallback = None

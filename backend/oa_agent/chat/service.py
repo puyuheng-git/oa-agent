@@ -52,6 +52,7 @@ from oa_agent.db.models import InterventionTask
 from oa_agent.runtime.llm import ModelConfig, build_chat_model, resolve_candidates, resolve_model
 from oa_agent.runtime import multi_agent, workflow_catalog
 from oa_agent.runtime.multi_agent import DomainSpec
+from oa_agent.runtime.subagents.registry import SubAgentRegistry
 from oa_agent.runtime.releases import Release, ReleaseError
 from oa_agent.runtime.run_service import (
     CANCEL_REQUESTED, CANCELLED, FAILED, RUNNING, SUCCEEDED, TERMINAL, WAITING_CONFIRMATION, WAITING_HUMAN,
@@ -807,6 +808,7 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
         runtime_routing=runtime_routing,
         recent_tool_names=_recent_tool_names(rt, session.thread_id),
         rule_tool_map=dict(FALLBACK_RULE_TOOLS),
+        subagents=SubAgentRegistry(str(getattr(rec, "run_id", "") or "run")),
     )
 
 

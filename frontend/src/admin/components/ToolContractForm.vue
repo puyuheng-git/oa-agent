@@ -206,6 +206,13 @@ function buildIdentityArgs(oa: string): Record<string, string> {
   return out
 }
 
+/** 按表单「写入参数名」生成强制身份实参，不写死 oa/userId */
+function buildIdentityArgs(oa: string): Record<string, string> {
+  if (!props.form.injectOa) return {}
+  const key = (props.form.identityParamName || 'oa').trim() || 'oa'
+  return { [key]: oa }
+}
+
 function runProbe() {
   if (!probeOa.value.trim() || !probeMode.value) return
   paramTableRef.value?.flush()
