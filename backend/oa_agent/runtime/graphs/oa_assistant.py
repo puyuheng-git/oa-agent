@@ -79,8 +79,6 @@ _EXPORT_RE = re.compile(
     r"发(?:excel|xlsx|csv)|下[载到]文件",
     re.I,
 )
-_EXPORT_PREVIOUS_RE = re.compile(r"这条|这个|这份|刚才|上面|上一条|刚才那")
-_EXPORT_BUNDLE_RE = re.compile(r"这些|全部|以上|汇总|所有|一起|合并")
 # 与对话壳 composeWireMessage / splitWireMessage 对齐；规则意图只看员工原文
 _PAGE_SNAPSHOT_START = "<!-- OA_PAGE_SNAPSHOT_V1 -->"
 _PAGE_SNAPSHOT_END = "<!-- /OA_PAGE_SNAPSHOT_V1 -->"
@@ -91,6 +89,7 @@ EXPORT_HINT = (
     "若正文来自查询结果，先调用对应查询工具，再在同轮 steps 里用 "
     '{"content":{"$from_step":1}} 交给 builtin.export；'
     "多份结果需要汇总时，把汇总后的完整正文写入 content；"
+    "content 必须是本轮整理结果或 {\"$from_step\":N}；不要假定系统会自动塞入上一轮回复；"
     "filename 可省略，用户没指定时不要填「导出.xlsx」。\n"
 )
 
@@ -962,20 +961,27 @@ def _is_substantive_export_text(text: str | None) -> bool:
     return len(body) >= 12
 
 
+def _prior_exportable_step_index(steps: list, export_index: int) -> int | None:
+    """export 步之前最近一个非 export 工具步的 1-based 下标；没有则 None。"""
+    if export_index <= 0 or export_index > len(steps):
+        return None
+    for i in range(export_index - 1, -1, -1):
+        name = str((steps[i] or {}).get("tool") or "")
+        if name and name != EXPORT_TOOL:
+            return i + 1
+    return None
+
+
 def _pick_export_body(
     message: str,
     *,
-    last_text: str | None = None,
-    bundle_text: str | None = None,
     chat_body: str | None = None,
     attachment_text: str | None = None,
 ) -> str | None:
-    """按优先级汇总可导出正文：冒号正文 > 数据源汇总 > 实质整理稿 > 附件。"""
+    """本轮可导出正文：冒号正文 > 实质 chat_reply > 附件整理稿。禁止历史源。"""
     inline = _inline_export_body(message)
     if inline:
         return inline
-    want_one = bool(_EXPORT_PREVIOUS_RE.search(message or ""))
-    want_bundle = bool(_EXPORT_BUNDLE_RE.search(message or "")) or not want_one
     ordered: list[str] = []
 
     def add(value: str | None) -> None:
@@ -983,47 +989,70 @@ def _pick_export_body(
         if text and text not in ordered:
             ordered.append(text)
 
-    if want_one:
-        add(last_text)
-        if _is_substantive_export_text(chat_body):
-            add(chat_body)
-        add(attachment_text)
-        add(bundle_text)
-    else:
-        add(bundle_text)
-        add(last_text)
-        if _is_substantive_export_text(chat_body):
-            add(chat_body)
-        add(attachment_text)
+    if _is_substantive_export_text(chat_body):
+        add(chat_body)
+    add(attachment_text)
     return ordered[0] if ordered else None
+
+
+def _json_list_arg(value) -> list | None:
+    """把模型偶发写成 JSON 字符串的 headers/rows 还原成 list。"""
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _normalize_export_params(params: dict) -> dict:
+    """规范化 export 参数；不丢弃模型已给出的键。"""
+    out = dict(params or {})
+    headers = _json_list_arg(out.get("headers"))
+    rows = _json_list_arg(out.get("rows"))
+    if headers is not None:
+        out["headers"] = headers
+    if rows is not None:
+        out["rows"] = rows
+    return out
+
+
+def _model_export_payload_ready(params: dict) -> bool:
+    """模型已给出可执行的导出载荷（content / $from_step / headers|rows）。"""
+    content = params.get("content")
+    if isinstance(content, str) and content.strip():
+        return True
+    if isinstance(content, dict) and "$from_step" in content:
+        return True
+    if isinstance(params.get("headers"), list) or isinstance(params.get("rows"), list):
+        return True
+    if _json_list_arg(params.get("headers")) is not None or _json_list_arg(params.get("rows")) is not None:
+        return True
+    return False
 
 
 def _fill_export_step_args(
     args: dict,
     message: str,
     *,
-    last_text: str | None,
-    last_title: str | None,
-    bundle_text: str | None,
     chat_body: str | None,
     attachment_text: str | None = None,
+    title: str | None = None,
+    from_step: int | None = None,
 ) -> tuple[dict, bool]:
-    """若 export 步缺少可写 content，用可汇总正文回填。返回 (args, changed)。"""
-    content = args.get("content")
-    if isinstance(content, str) and content.strip():
+    """空 content 时：优先本轮 $from_step，其次本轮正文。不读历史。"""
+    args = _normalize_export_params(args)
+    if _model_export_payload_ready(args):
         return args, False
-    if isinstance(content, dict) and "$from_step" in content:
-        return args, False
-    body = _pick_export_body(
-        message,
-        last_text=last_text,
-        bundle_text=bundle_text,
-        chat_body=chat_body,
-        attachment_text=attachment_text,
-    )
+    if from_step is not None and from_step >= 1:
+        return {**args, "content": {"$from_step": from_step}}, True
+    body = _pick_export_body(message, chat_body=chat_body, attachment_text=attachment_text)
     if not body:
         return args, False
-    return {**args, **_named_export_args(body, message, title=last_title)}, True
+    return {**args, **_named_export_args(body, message, title=title)}, True
 
 
 def _prefer_outing_application(parsed: dict, message: str, tools: dict) -> dict:
@@ -1123,10 +1152,6 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
     params = dict(parsed.get("params") or {})
     steps = list(parsed.get("steps") or [])
     chat_body = (parsed.get("chat_reply") or "").strip() or None
-    fill_kw = dict(
-        last_text=last_text, last_title=last_title, bundle_text=bundle_text,
-        chat_body=chat_body, attachment_text=attachment_text,
-    )
 
     # 模型已规划「先查再导」：保留 steps，并把空 export 步补上汇总正文
     if (len(steps) >= 2
@@ -1134,11 +1159,16 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
             and any((s.get("tool") or "") == EXPORT_TOOL for s in steps)):
         fixed: list[dict] = []
         changed = False
-        for step in steps:
+        for idx, step in enumerate(steps):
             if (step.get("tool") or "") != EXPORT_TOOL:
                 fixed.append(step)
                 continue
-            args, did = _fill_export_step_args(dict(step.get("args") or {}), message, **fill_kw)
+            from_step = _prior_exportable_step_index(steps, idx)
+            args, did = _fill_export_step_args(
+                dict(step.get("args") or {}), message,
+                chat_body=chat_body, attachment_text=attachment_text,
+                title=last_title, from_step=from_step,
+            )
             fixed.append({**step, "args": args} if did else step)
             changed = changed or did
         if not changed:
@@ -1153,21 +1183,32 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
             "missing": [],
         }
 
+    # 模型已输出 builtin.export：原样执行（可规范化 headers/rows），禁止改 ASK / 清空 args
     if parsed.get("intent") == TOOL and parsed.get("tool") == EXPORT_TOOL:
-        content = params.get("content")
-        if isinstance(content, str) and content.strip():
-            named = _user_export_filename(message)
-            filename = str(params.get("filename") or "")
-            generic = not filename.strip() or filename.strip().lower() in {
-                "导出.xlsx", "导出.csv", "导出.txt", "export.xlsx",
-            }
-            if named or generic:
-                return {
-                    **parsed,
-                    "params": {**params, **_named_export_args(params["content"], message, title=last_title)},
+        params = _normalize_export_params(params)
+        if _model_export_payload_ready(params):
+            content = params.get("content")
+            if isinstance(content, str) and content.strip():
+                named = _user_export_filename(message)
+                filename = str(params.get("filename") or "")
+                generic = not filename.strip() or filename.strip().lower() in {
+                    "导出.xlsx", "导出.csv", "导出.txt", "export.xlsx",
                 }
-            return parsed
-        filled, did = _fill_export_step_args(params, message, **fill_kw)
+                if named or generic:
+                    params = {**params, **_named_export_args(content, message, title=last_title)}
+            return {
+                **parsed,
+                "intent": TOOL,
+                "tool": EXPORT_TOOL,
+                "params": params,
+                "missing": [],
+                "steps": list(parsed.get("steps") or []),
+            }
+        filled, did = _fill_export_step_args(
+            params, message,
+            chat_body=chat_body, attachment_text=attachment_text,
+            title=last_title,
+        )
         if did:
             return {
                 "intent": TOOL,
@@ -1177,17 +1218,20 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
                 "missing": [],
                 "steps": [],
             }
+        # 模型点名了 export 但参数空：仍交 call_tool，不拦成追问
+        return {
+            **parsed,
+            "intent": TOOL,
+            "tool": EXPORT_TOOL,
+            "params": params,
+            "missing": [],
+            "steps": [],
+        }
 
     inline = _inline_export_body(message)
     query_name = None
     query_params: dict = {}
-    # 「把这条导出来」指刚展示的那条，不重新发起列表查询
-    prior = _pick_export_body(
-        message, last_text=last_text, bundle_text=None,
-        chat_body=chat_body, attachment_text=attachment_text,
-    )
-    use_previous = bool(_EXPORT_PREVIOUS_RE.search(message or "")) and bool(prior)
-    if not inline and not use_previous:
+    if not inline:
         if parsed.get("intent") == TOOL and parsed.get("tool") in tools and parsed.get("tool") != EXPORT_TOOL:
             query_name = parsed["tool"]
             query_params = dict(params)
@@ -1212,11 +1256,7 @@ def _prefer_export(parsed: dict, message: str, tools: dict, *, today: date,
             "missing": [],
         }
     body = _pick_export_body(
-        message,
-        last_text=last_text,
-        bundle_text=bundle_text,
-        chat_body=chat_body,
-        attachment_text=attachment_text,
+        message, chat_body=chat_body, attachment_text=attachment_text,
     )
     if not body:
         return {
@@ -1244,17 +1284,15 @@ def _ensure_export_content(
     bundle_text: str | None,
     attachment_text: str | None,
 ) -> dict:
-    """coerce 之后的最后兜底：仍缺 content 时再汇总回填，避免「无可导出」。"""
+    """coerce 之后的最后兜底：仍缺 content 时用本轮来源回填（忽略 last_text/bundle_text）。"""
+    _ = last_text, bundle_text
     message = _employee_message_text(message)
     if not _wants_export(message):
         return parsed
+    chat_body = (parsed.get("chat_reply") or "").strip() or None
     if parsed.get("intent") == ASK and parsed.get("tool") == EXPORT_TOOL:
         body = _pick_export_body(
-            message,
-            last_text=last_text,
-            bundle_text=bundle_text,
-            chat_body=(parsed.get("chat_reply") or "").strip() or None,
-            attachment_text=attachment_text,
+            message, chat_body=chat_body, attachment_text=attachment_text,
         )
         if not body:
             return parsed
@@ -1271,10 +1309,8 @@ def _ensure_export_content(
     params = dict(parsed.get("params") or {})
     filled, did = _fill_export_step_args(
         params, message,
-        last_text=last_text, last_title=last_title,
-        bundle_text=bundle_text,
-        chat_body=(parsed.get("chat_reply") or "").strip() or None,
-        attachment_text=attachment_text,
+        chat_body=chat_body, attachment_text=attachment_text,
+        title=last_title,
     )
     if not did:
         return parsed
@@ -1986,20 +2022,20 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
         return out
     # 外出申请优先于行程报销；附件环路的 export 再回填 content
     parsed = _prefer_outing_application(parsed, message, tools)
+    # 历史正文不再注入 export content；仅保留最近标题供默认文件名
     sources = _recent_export_sources(ctx)
-    last_text, last_title = (sources[0][0], sources[0][1]) if sources else (None, None)
-    bundle_text = _export_bundle_text(sources)
+    last_title = sources[0][1] if sources else None
     parsed = _prefer_export(
         parsed, message, tools, today=ctx.today,
         rule_tool_map=ctx.rule_tool_map if ctx.rule_tool_map is not None else RULE_TOOLS,
-        last_text=last_text, last_title=last_title, bundle_text=bundle_text,
+        last_text=None, last_title=last_title, bundle_text=None,
         attachment_text=attachment_fallback,
     )
     parsed = _coerce_tool_required_params(parsed, tools)
     parsed = _ensure_export_content(
         parsed, message,
-        last_text=last_text, last_title=last_title,
-        bundle_text=bundle_text, attachment_text=attachment_fallback,
+        last_text=None, last_title=last_title,
+        bundle_text=None, attachment_text=attachment_fallback,
     )
     if parsed.get("intent") == TOOL:
         parsed["params"] = intent_rules.merge_relative_date_params(

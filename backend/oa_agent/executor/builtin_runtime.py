@@ -232,8 +232,21 @@ class BuiltinRuntime:
         from oa_agent.executor.export_formats import CONTENT_TYPES, encode_export, normalize_format, safe_filename
 
         content = args.get("content")
-        headers = args.get("headers") if isinstance(args.get("headers"), list) else None
-        rows = args.get("rows") if isinstance(args.get("rows"), list) else None
+
+        def _as_list(value):
+            if isinstance(value, list):
+                return value
+            if isinstance(value, str) and value.strip():
+                try:
+                    import json as _json
+                    parsed = _json.loads(value)
+                except Exception:
+                    return None
+                return parsed if isinstance(parsed, list) else None
+            return None
+
+        headers = _as_list(args.get("headers"))
+        rows = _as_list(args.get("rows"))
         has_table = headers is not None or rows is not None
         if not has_table and (not isinstance(content, str) or not content):
             raise _invalid("缺少参数 content（或提供 headers+rows）")
