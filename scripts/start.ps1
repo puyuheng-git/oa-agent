@@ -1,21 +1,30 @@
 ﻿<#
 .SYNOPSIS
-  启动 OA LangGraph Agent（单进程 / 单 worker）。
+  启动 OA LangGraph Agent。
 
 .DESCRIPTION
   1. 安装/同步后端依赖（uv sync）
   2. 前端未构建或指定 -Build 时构建前端（npm ci + npm run build）
   3. 已安装（data/bootstrap.json 存在）时执行数据库迁移（alembic upgrade head）
-  4. 启动 uvicorn（必须单 worker：运行状态、取消标记、Checkpointer 都在进程内，见部署文档）
+  4. 启动 uvicorn（进程内仍 --workers 1；水平扩展靠多进程 + OA_AGENT_ROLE）
+
+.PARAMETER Role
+  进程角色：all（默认，本地单进程）/ api / worker / wecom。
+  多实例时 api|worker|wecom 须配置 Redis 与 Postgres checkpointer（见部署文档）。
 
 .EXAMPLE
-  .\scripts\start.ps1                       # MySQL，Cookie Secure，需 HTTPS 反代
+  .\scripts\start.ps1                       # 本地 all
   .\scripts\start.ps1 -Port 9000 -Build
+  .\scripts\start.ps1 -Role api -Port 8765
+  .\scripts\start.ps1 -Role worker -Port 8766
+  .\scripts\start.ps1 -Role wecom -Port 8767
 #>
 param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8765,
     [string]$DataDir = "",
+    [ValidateSet("all", "api", "worker", "wecom")]
+    [string]$Role = "all",
     [switch]$Build
 )
 $ErrorActionPreference = "Stop"
@@ -23,6 +32,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 if (-not $DataDir) { $DataDir = Join-Path $Root "data" }
 $DataDir = [IO.Path]::GetFullPath($DataDir)
 $env:OA_AGENT_DATA_DIR = $DataDir
+$env:OA_AGENT_ROLE = $Role
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "未找到 uv：请先安装 https://docs.astral.sh/uv/" }
 
@@ -56,6 +66,9 @@ try {
     } else {
         Write-Host "尚未安装：启动后访问 http://${BindHost}:${Port}/setup/ ，安装令牌在 $DataDir\setup.token" -ForegroundColor Cyan
     }
-    Write-Host "启动 Agent：http://${BindHost}:${Port}/  数据目录：$DataDir"
+    Write-Host "启动 Agent：http://${BindHost}:${Port}/  角色：$Role  数据目录：$DataDir"
+    if ($Role -ne "all") {
+        Write-Host "多实例提示：需 Redis；且 OA_AGENT_CHECKPOINT_BACKEND=postgres + OA_AGENT_CHECKPOINT_URL" -ForegroundColor Yellow
+    }
     uv run uvicorn oa_agent.main:app --host $BindHost --port $Port --workers 1 --proxy-headers
 } finally { Pop-Location }

@@ -17,6 +17,7 @@ from oa_agent.errors import AppError
 from oa_agent.executor.catalog import Catalog, SkillState
 from oa_agent.executor.registry import ToolRegistry
 from oa_agent.observability.events import RUN_COLUMNS, EventSink, RunRecorder
+from oa_agent.runtime import cancel_store
 from oa_agent.runtime.checkpointer import open_checkpointer
 from oa_agent.runtime.graphs import travel_query, travel_reimburse_submit
 from oa_agent.runtime.intervention import InterventionService
@@ -126,7 +127,12 @@ class AgentEngine:
     def start(self) -> None:
         self.sink.start()
         try:
-            self.runs.recover_interrupted()
+            from oa_agent.runtime.worker import has_lease
+
+            kv = self._cancel_kv()
+            self.runs.recover_interrupted(
+                lease_check=(lambda rid: has_lease(kv, rid)) if kv is not None else None,
+            )
         except SQLAlchemyError:
             log.exception("启动恢复失败（监控库不可用？")
         try:
@@ -222,15 +228,30 @@ class AgentEngine:
             why = "；".join(f"{s.name}：{'已停用' if not s.enabled else '；'.join(s.errors) or '校验未通过'}" for s in self.skill_states.values()) or "未配置任何 Skill"
             raise AppError(503, "SKILL_DISABLED", f"没有可用的 Skill（{why}")
 
-    # ---- 取消 ----
+    # ---- 取消（KV 跨实例；无 KV 时回落进程内 set，兼容单测）----
+    def _cancel_kv(self):
+        holder = getattr(self, "progress_kv", None)
+        if holder is None:
+            return None
+        return getattr(holder, "current", holder)
+
     def request_cancel(self, run_id: str) -> None:
         self._cancel_requested.add(run_id)
+        kv = self._cancel_kv()
+        if kv is not None:
+            cancel_store.request_cancel(kv, run_id)
 
     def is_executing(self, run_id: str) -> bool:
         return run_id in self._contexts
 
     def cancel_checker(self, run_id: str) -> Callable[[], bool]:
-        return lambda: run_id in self._cancel_requested
+        def _check() -> bool:
+            if run_id in self._cancel_requested:
+                return True
+            kv = self._cancel_kv()
+            return bool(kv is not None and cancel_store.is_cancel_requested(kv, run_id))
+
+        return _check
 
     # ---- 执行 ----
     def _run_graph(self, ctx: travel_query.RunContext, graph_input, thread_id: str) -> dict:
@@ -250,6 +271,9 @@ class AgentEngine:
                 pass
             self._contexts.pop(run_id, None)
             self._cancel_requested.discard(run_id)
+            kv = self._cancel_kv()
+            if kv is not None:
+                cancel_store.clear_cancel(kv, run_id)
 
     def _run_write_graph(self, ctx: travel_reimburse_submit.WriteRunContext, graph_input, thread_id: str) -> dict:
         run_id = ctx.recorder.run_id
@@ -260,6 +284,9 @@ class AgentEngine:
         finally:
             self._write_contexts.pop(run_id, None)
             self._cancel_requested.discard(run_id)
+            kv = self._cancel_kv()
+            if kv is not None:
+                cancel_store.clear_cancel(kv, run_id)
 
     def invoke(self, ctx: travel_query.RunContext, message: str, thread_id: str,
                attachment_ids: list[str] | None = None) -> dict:

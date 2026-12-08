@@ -157,6 +157,7 @@ export const EVENT_LABELS: Record<string, string> = {
   node_error: '节点出错',
   tool_call_start: 'Tool 调用',
   tool_call_end: 'Tool 返回',
+  upstream_http: '上游 HTTP',
   model_call: '模型调用',
   checkpoint_saved: '保存检查点',
   checkpoint_restored: '恢复检查点',

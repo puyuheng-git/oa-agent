@@ -156,6 +156,9 @@ def _run_chat(rt, session, key, text, msgid, streamer, attachment_ids: list[str]
     try:
         client_msg = f"wecom:{msgid or uuid.uuid4().hex}"
         service.guard_message(rt, session, text, client_msg, attachment_ids=attachment_ids or None)
+        # 队列模式：入队后订流回推企微；与 Web SSE 共用 Worker
+        if service._queue_enabled(rt):
+            return _run_chat_queued(rt, session, key, text, streamer, attachment_ids)
         return service.handle_message(
             rt, session, text, new_request_id(), session_key=key,
             on_delta=streamer.delta, attachment_ids=attachment_ids or None,
@@ -165,6 +168,35 @@ def _run_chat(rt, session, key, text, msgid, streamer, attachment_ids: list[str]
     except Exception:  # noqa: BLE001 —— 已发出「正在查询」，必须结束这条流式消息
         log.exception("企业微信消息处理失败")
         return {"type": "error", "content": service.text(rt, "generic_failure")}
+
+
+def _run_chat_queued(rt, session, key, text, streamer, attachment_ids: list[str]) -> dict:
+    from oa_agent.runtime.run_stream import subscribe
+
+    info = service.enqueue_run(
+        rt, session, text, new_request_id(), session_key=key,
+        attachment_ids=attachment_ids or None,
+    )
+    run_id = info["run_id"]
+    for event, data in subscribe(rt.run_stream, run_id, heartbeat_sec=15):
+        if event == "delta" and isinstance(data, dict):
+            piece = data.get("text") or ""
+            if piece:
+                streamer.delta(piece)
+        elif event == "done" and isinstance(data, dict):
+            reply = data.get("reply")
+            if isinstance(reply, dict):
+                return reply
+            cached = service.load_reply(rt, run_id)
+            return cached or {"type": "text", "content": "", "data": None}
+        elif event == "error" and isinstance(data, dict):
+            return {
+                "type": "error",
+                "content": data.get("message") or service.text(rt, "generic_failure"),
+                "error_code": data.get("code") or "INTERNAL_ERROR",
+            }
+    cached = service.load_reply(rt, run_id)
+    return cached or {"type": "error", "content": service.text(rt, "generic_failure"), "error_code": "RUN_TIMEOUT"}
 
 
 def _save_wecom_uploads(rt, session: ChatSession, media_items: list) -> list[str]:
@@ -330,6 +362,7 @@ class WeComChannel:
         self._pending: dict[str, tuple[threading.Event, dict]] = {}
         self._pool = ThreadPoolExecutor(self._number("workers", WORKERS), thread_name_prefix="wecom")
         self._status: dict = {"status": "未配置"}
+        self._lock_owner = f"wecom-{uuid.uuid4().hex[:12]}"
 
     @property
     def status(self) -> dict:
@@ -402,22 +435,33 @@ class WeComChannel:
         self._set("已停止")
 
     def _session(self, cfg: tuple[str, str, str]) -> None:
+        from oa_agent.channels.wecom_lock import release_bot_lock, try_acquire_bot_lock
+
         bot_id, secret, url = cfg
-        self._set("连接中")
+        kv = self.rt.kv.current
+        lock_ttl = int(self._number("lock_ttl_seconds", 45))
+        if not try_acquire_bot_lock(kv, bot_id, self._lock_owner, lock_ttl):
+            self._set("待命", f"Bot {bot_id} 长连接由其它实例持有，等待抢锁", bot_id=bot_id)
+            self._stop.wait(min(10, lock_ttl / 2 or 5))
+            return
+        self._set("连接中", bot_id=bot_id)
         # 企业微信服务端不支持 WebSocket 协议层 ping（收到即断开），保活只能靠应用层 cmd=ping
-        with self._connect(url, open_timeout=10, close_timeout=2, ping_interval=None, compression=None) as ws:
-            self._ws = ws
-            try:
-                self._send({"cmd": "aibot_subscribe", "headers": {"req_id": _req_id()},
-                            "body": {"bot_id": bot_id, "secret": secret}})
-                ack = json.loads(ws.recv(timeout=SUBSCRIBE_TIMEOUT))
-                if ack.get("errcode") != 0:
-                    raise SubscribeFailed(f"订阅失败 errcode={ack.get('errcode')} errmsg={ack.get('errmsg')}")
-                self._set("已连接", bot_id=bot_id, connected_at=int(time.time()))
-                log.info("企业微信长连接已建立：bot_id=%s", bot_id)
-                self._loop(ws, cfg)
-            finally:
-                self._ws = None
+        try:
+            with self._connect(url, open_timeout=10, close_timeout=2, ping_interval=None, compression=None) as ws:
+                self._ws = ws
+                try:
+                    self._send({"cmd": "aibot_subscribe", "headers": {"req_id": _req_id()},
+                                "body": {"bot_id": bot_id, "secret": secret}})
+                    ack = json.loads(ws.recv(timeout=SUBSCRIBE_TIMEOUT))
+                    if ack.get("errcode") != 0:
+                        raise SubscribeFailed(f"订阅失败 errcode={ack.get('errcode')} errmsg={ack.get('errmsg')}")
+                    self._set("已连接", bot_id=bot_id, connected_at=int(time.time()))
+                    log.info("企业微信长连接已建立：bot_id=%s", bot_id)
+                    self._loop(ws, cfg)
+                finally:
+                    self._ws = None
+        finally:
+            release_bot_lock(kv, bot_id, self._lock_owner)
 
     def _loop(self, ws, cfg) -> None:
         last_ping = last_recv = last_cfg = time.monotonic()
@@ -429,6 +473,9 @@ class WeComChannel:
                 last_ping = now
             if now - last_cfg >= CONFIG_POLL:
                 last_cfg = now
+                from oa_agent.channels.wecom_lock import renew_bot_lock
+
+                renew_bot_lock(self.rt.kv.current, cfg[0], self._lock_owner, int(self._number("lock_ttl_seconds", 45)))
                 if self._config() != cfg:
                     log.info("企业微信配置已变更，重新连接")
                     return

@@ -159,6 +159,11 @@ CHAT_CORS_ORIGINS=https://chat.example.com
 | `OA_AGENT_TENANT_ID` | `dscpa` | 租户标识 |
 | `CHAT_CORS_ORIGINS` | 空 | 逗号分隔的对话站 Origin；仅作用于 `/v1/chat/*` |
 | `OA_AGENT_ALLOW_SQLITE` | `false` | 仅测试；生产禁止 |
+| `OA_AGENT_ROLE` | `all` | 进程角色：`all`（本地单进程）/ `api` / `worker` / `wecom`；多实例时 `api\|worker\|wecom` 须配 Postgres checkpointer。也可用 `.\scripts\start.ps1 -Role api` |
+| `OA_AGENT_CHECKPOINT_BACKEND` | `sqlite` | `sqlite` 或 `postgres`；多实例角色必须 `postgres` |
+| `OA_AGENT_CHECKPOINT_URL` | 空 | Postgres checkpointer 连接串（多实例必填） |
+
+同机多角色示例与压测清单：[部署手册](docs/ops/deployment.md)、[load-test-checklist](docs/ops/load-test-checklist.md)。
 
 ### 5. 系统服务 / 升级 / 备份
 
