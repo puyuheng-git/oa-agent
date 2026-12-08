@@ -146,6 +146,13 @@ DEFAULT_CONFIG: dict = {
     "max_execution_time": 300,
     "max_total_tokens": 200000,
     "subagent_max_rounds": 4,       # 子 Agent 小循环轮次上限
+    # Cursor 对齐控制面（cursor-parity-agent-control-plane）
+    "agent_mode": "auto",           # auto | plan_first | execute
+    "skill_gate_threshold": 35,     # Skill 硬门禁匹配阈值（0～100 百分制）
+    "todo_strict": False,           # True：未完成 Todo 禁止成功收尾
+    "verify_before_respond": True,  # respond 前证据校验
+    # 子 Agent 类型覆盖：{"explore": {"max_rounds": 6, "llm_model_id": null}, ...}
+    "subagent_type_overrides": {},
 }
 
 SELECT_PROMPT = """你是 OA 助手的工具选择器。今天是 {today}（{weekday}）"
@@ -206,7 +213,7 @@ MEMORY_ACTIONS_PROMPT = """3. 员工明确要求你长期记住或忘记某事�
 CHAIN_PROMPT = """4. ReAct：根据 Tool observations 决定下一步；需要工具时输出 tool（可多 steps），得出结论时输出 chat。
 {{"action": "tool", "steps": [{{"tool": "工具A", "args": {{...}}}}, {{"tool": "工具B", "args": {{"参数": {{"$ref": "step1.list[0].字段"}}}}}}]}}
 - 同批 steps 可写 $ref（系统代取值）；批结束后结果会进入 observations，你下一轮能看见摘要。
-- 复杂多步调研可用 builtin.subagent_spawn（type=page|general）派生子 Agent，用 subagent_message 续聊（子上下文保留），完成后 subagent_destroy；子 Agent 只有只读工具，写操作仍由你执行。
+- 复杂多步调研可用 builtin.subagent_spawn（type=page|general|explore|sheet|verify）派生子 Agent，用 subagent_message 续聊（子上下文保留），完成后 subagent_destroy；子 Agent 只有只读工具，写操作仍由你执行。verify 用于核对证据（回传 verdict=pass|fail）。
 - 仅当员工需要某 Skill 包的文件/脚本能力，且该包出现在目录中时，才 builtin.skill 加载正文；对话内 Markdown 图表/表格/总结直接 chat，不要为「看起来像表格」去加载办公 Skill。
 - 不要把 Skill 说明书或工具原始 JSON 整段贴给员工；可自由用 Markdown 重组 observations 中的真实字段作答，勿编造未出现的值。
 - 同批最多 {max_steps} 步；一步能完成的不要拆。
@@ -282,6 +289,14 @@ class TravelState(TypedDict, total=False):
     recent_fingerprints: list
     # fail:{fingerprint} 列表，用于 max_tool_retries 统计同参失败次数
     failed_tool_fingerprints: list
+    # 控制面：动态 Todo / 计划确认
+    todos: list
+    plan_approved: bool
+    needs_plan: bool
+    confirm_payload: dict | None
+    confirm_task_id: str | None
+    confirm_token: str | None
+    confirm_expire_at: str | None
 
 
 class RunCancelled(Exception):
@@ -319,6 +334,8 @@ class RunContext:
     rule_tool_map: dict[str, str] | None = None
     # 本 run 子 Agent 注册表（主 Agent 可 spawn/message/destroy）
     subagents: Any = None
+    # Skill 硬门禁本轮决策（understand 写入）
+    skill_gate: Any = None
 
     def candidates(self, router: bool = False) -> list[tuple[object, ModelConfig]]:
         """understand/chat 调用的有序候选：优先 *_pairs，缺省退回单模型；router 无专用模型时回退主模型。"""
@@ -1880,6 +1897,32 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
     }
     tools = ctx.tools()
     message = state.get("message") or ""
+    # Skill 硬门禁：匹配并注入（forced /name 优先）
+    from oa_agent.runtime import skill_gate as skill_gate_mod
+
+    loaded_names = list(getattr(ctx, "_skill_loaded_names", None) or [])
+    gate = skill_gate_mod.evaluate(
+        message=message,
+        packs=ctx.skill_packs or [],
+        forced_skill_content=ctx.forced_skill_content or "",
+        already_loaded=loaded_names,
+        config=ctx.config,
+        has_attachments=bool(state.get("attachment_ids") or state.get("thread_files")),
+    )
+    ctx.skill_gate = gate
+    try:
+        ctx.recorder.event(
+            "skill_gate",
+            node_name="understand",
+            metadata={
+                "matched": list(gate.matched)[:12],
+                "loaded": sorted(gate.loaded_names)[:12],
+                "forced": gate.forced,
+                "scores": {k: round(v, 3) for k, v in list(gate.scores.items())[:12]},
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
     # 每轮从基线记忆重建，避免 observation / 附件正文在多轮 ReAct 中重复叠加
     if not hasattr(ctx, "_base_long_term_memory"):
         ctx._base_long_term_memory = ctx.long_term_memory or ""
@@ -1887,6 +1930,8 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
     base_ltm = str(getattr(ctx, "_base_long_term_memory", "") or "").strip()
     if base_ltm:
         mem_parts.append(base_ltm)
+    if (gate.injected_content or "").strip():
+        mem_parts.append("## Skill 硬门禁注入\n" + gate.injected_content.strip())
     obs_block = ""
     obs_ids = keep_react["recent_observation_ids"]
     if obs_ids and ctx.data_dir is not None:
@@ -1969,6 +2014,32 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
     out = {**reset, **keep_react, **parsed, **extra}
     out["meta_continue"] = False
     out["meta_state"] = {}
+    # Todo ops（模型可选 todo_ops）
+    from oa_agent.runtime.todo_ops import apply_todo_ops, has_open_todos, public_todos
+
+    todos, todo_errs = apply_todo_ops(state.get("todos"), parsed.get("todo_ops") if isinstance(parsed, dict) else None)
+    out["todos"] = todos
+    if todo_errs:
+        try:
+            ctx.recorder.event(
+                "todo_ops", node_name="understand", status="error",
+                metadata={"errors": todo_errs[:8]},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    out["plan_approved"] = bool(state.get("plan_approved"))
+    # Plan 闸：是否需要员工确认
+    from oa_agent.runtime.plan_gate import needs_plan_confirm
+
+    if out.get("intent") == TOOL:
+        out["needs_plan"] = needs_plan_confirm(
+            agent_mode=ctx.config.get("agent_mode"),
+            steps=out.get("steps") or [],
+            tools=tools,
+            plan_approved=bool(out.get("plan_approved")),
+        )
+    else:
+        out["needs_plan"] = False
     # ReAct 中途（已有 observation）若模型输出无效落到 HELP：禁止甩能力菜单，改为可重试的 chat
     if (
         out.get("intent") == HELP
@@ -1985,14 +2056,35 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
         out["intent_source"] = out.get("intent_source") or "rules"
     # 最终回答/追问：写 finish_reason，结束 ReAct 环
     if out.get("intent") == CHAT and (out.get("chat_reply") or "").strip():
-        out["finish_reason"] = FINISH_ANSWER
-        out["task_status"] = "completed"
+        # todo_strict：未完成 Todo 不得成功收尾
+        if ctx.config.get("todo_strict") and has_open_todos(out.get("todos")):
+            out["finish_reason"] = None
+            out["task_status"] = TASK_RUNNING
+            out["replan"] = True
+            out["chat_reply"] = (
+                (out.get("chat_reply") or "")
+                + "\n\n（系统：仍有未完成 Todo，请先更新任务清单或继续执行。）"
+            ).strip()
+            out["intent"] = CHAT
+        else:
+            out["finish_reason"] = FINISH_ANSWER
+            out["task_status"] = "completed"
     elif out.get("intent") == ASK:
         out["finish_reason"] = FINISH_ASK
         out["task_status"] = "waiting_confirmation"
     elif out.get("intent") == TOOL:
         out["finish_reason"] = None
         out["task_status"] = TASK_RUNNING
+    # 进度通道可带 todos
+    try:
+        snap = public_todos(out.get("todos"))
+        if snap:
+            ctx.recorder.event(
+                "todo_progress", node_name="understand",
+                metadata={"todos": snap},
+            )
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -2699,6 +2791,61 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
             "react_round": react_round + 1,
         }
 
+    ledger, obs_store, result_store = _react_stores(ctx)
+
+    # Skill 硬门禁：未加载则拦截 skill_exec 等
+    from oa_agent.runtime import skill_gate as skill_gate_mod
+
+    gate = getattr(ctx, "skill_gate", None)
+    if gate is None:
+        gate = skill_gate_mod.evaluate(
+            message=str(state.get("message") or ""),
+            packs=ctx.skill_packs or [],
+            forced_skill_content=ctx.forced_skill_content or "",
+            config=ctx.config,
+        )
+        ctx.skill_gate = gate
+    skill_arg = None
+    if isinstance(args, dict):
+        skill_arg = args.get("name") or args.get("skill") or args.get("skill_name")
+    allowed, deny_reason = skill_gate_mod.check_tool_allowed(
+        gate, name, skill_name=str(skill_arg) if skill_arg else None,
+    )
+    if not allowed:
+        try:
+            ctx.recorder.event(
+                "skill_gate", node_name="call_tool", status="blocked",
+                tool_name=name,
+                metadata={"reason": deny_reason, "required_skill": skill_arg},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        obs = build_observation(
+            task_id=task_id, run_id=run_id, execution_id="exec_skill_gate",
+            tool=name, round_no=react_round, step_index=index, status="error",
+            summary=deny_reason,
+            error={"code": "SKILL_GATE_BLOCKED", "message": deny_reason, "retryable": True},
+        )
+        obs_ids = list(state.get("recent_observation_ids") or [])
+        if obs_store is not None:
+            obs_store.save(obs)
+            obs_ids = _append_obs_id(state, obs["observation_id"])
+        step["status"] = STEP_ERROR
+        steps[index] = step
+        return {
+            "tool_result": None, "handoff": None, "tool": name, "params": args,
+            "step_index": len(steps), "step_results": results, "steps": steps,
+            "recent_observation_ids": obs_ids, "replan": True,
+            "react_round": react_round + 1, "chain_stop": None,
+            "task_status": TASK_RUNNING,
+        }
+    # 成功 load 后标记已加载
+    if name == skill_gate_mod.SKILL_LOAD and skill_arg:
+        skill_gate_mod.mark_loaded(gate, str(skill_arg))
+        names = set(getattr(ctx, "_skill_loaded_names", None) or [])
+        names.add(str(skill_arg))
+        ctx._skill_loaded_names = names
+
     spec = ctx.executor.registry.get(name)
     if spec is not None and ctx.skills is not None and name not in ctx.tools():
         summary = f"Tool 对当前员工不可见：{name}"
@@ -2725,7 +2872,6 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
     failed_fps = list(state.get("failed_tool_fingerprints") or [])
     fail_count = sum(1 for item in failed_fps if item == fp)
     max_retries = max(0, int(ctx.num("max_tool_retries")))
-    ledger, obs_store, result_store = _react_stores(ctx)
     if fail_count > max_retries:
         summary = (
             f"工具 {name} 相同参数已连续失败 {fail_count} 次，已达重试上限。"
@@ -3055,6 +3201,56 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
     return out
 
 
+def prepare_plan_confirm(state: TravelState, ctx: RunContext) -> dict:
+    """签发计划确认令牌（仅执行一次；resume 不会回到此节点）。"""
+    from oa_agent.runtime import confirmation
+    from oa_agent.runtime.plan_gate import build_plan_payload
+    from oa_agent.runtime.run_service import WAITING_CONFIRMATION
+
+    steps = list(state.get("steps") or [])
+    payload = build_plan_payload(
+        steps=steps, tools=ctx.tools(), message=str(state.get("message") or ""),
+    )
+    if ctx.session_factory is None:
+        # 无会话工厂时无法签发令牌：直接放行执行（本地/测试兜底）
+        return {"plan_approved": True, "confirm_payload": payload, "needs_plan": False}
+    with ctx.session_factory() as db, db.begin():
+        issued = confirmation.issue(
+            db, ctx.tenant_id, run_id=str(state.get("run_id") or ""),
+            oa=ctx.identity.oa, workflow_version=WORKFLOW_VERSION, payload=payload,
+            reason="确认执行计划",
+        )
+    try:
+        ctx.recorder.event(
+            "run_waiting_confirmation", status=WAITING_CONFIRMATION,
+            metadata={"task_id": issued.task_id, "confirm_kind": "agent_plan"},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "confirm_payload": payload,
+        "confirm_task_id": issued.task_id,
+        "confirm_token": issued.token,
+        "confirm_expire_at": issued.expire_at.isoformat(),
+        "plan_approved": False,
+    }
+
+
+def wait_plan_confirm(state: TravelState, ctx: RunContext) -> dict:
+    """interrupt 挂起；员工确认后 resume 到此继续 call_tool。"""
+    payload = state.get("confirm_payload") or {}
+    interrupt({
+        "run_id": state.get("run_id"),
+        "kind": "user_confirm",
+        "confirm_kind": "agent_plan",
+        "task_id": state.get("confirm_task_id"),
+        "token": state.get("confirm_token"),
+        "expire_at": state.get("confirm_expire_at"),
+        "payload": payload,
+    })
+    return {"plan_approved": True}
+
+
 def human_handoff(state: TravelState, ctx: RunContext) -> dict:
     """挂起等待管理员决定；恢复时再鉴权 + 查 Ledger，禁止凭 Checkpoint 盲重试副作用。"""
     from oa_agent.runtime.react.constants import FINISH_CANCELLED, TASK_CANCELLED, TASK_RUNNING
@@ -3167,18 +3363,89 @@ def human_handoff(state: TravelState, ctx: RunContext) -> dict:
 # ---- respond / remember ----
 
 def respond(state: TravelState, ctx: RunContext) -> dict:
+    from oa_agent.runtime.react.verify import verify_reply
+    from oa_agent.runtime.todo_ops import has_open_todos, public_todos
+
     preset = state.get("reply")
     if isinstance(preset, dict) and preset.get("type") == "error" and preset.get("content"):
         reply = preset
     else:
         reply = _reply(state, ctx)
+
+    # todo_strict：仍有未完成 Todo 则打回 understand
+    if ctx.config.get("todo_strict") and has_open_todos(state.get("todos")):
+        try:
+            ctx.recorder.event(
+                "todo_strict_block", node_name="respond",
+                metadata={"todos": public_todos(state.get("todos"))},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "reply": None,
+            "chat_reply": "还有未完成的任务项，请先继续处理或更新 Todo 状态后再结束。",
+            "intent": CHAT,
+            "finish_reason": None,
+            "replan": True,
+            "task_status": "running",
+        }
+
+    # 完成前证据校验
+    verify_on = ctx.config.get("verify_before_respond", True)
+    if verify_on is not False:
+        obs_list: list = []
+        obs_ids = list(state.get("recent_observation_ids") or [])
+        if obs_ids and ctx.data_dir is not None:
+            from oa_agent.runtime.react.observation import ObservationStore
+
+            store = ObservationStore(Path(ctx.data_dir), ctx.tenant_id)
+            obs_list = store.load_many(obs_ids)
+        draft = str((reply or {}).get("content") or state.get("chat_reply") or "")
+        verdict = verify_reply(draft=draft, observations=obs_list, enabled=True)
+        if not verdict.ok:
+            try:
+                ctx.recorder.event(
+                    "completion_verify", node_name="respond", status="failed",
+                    metadata={"reason": verdict.reason, "replan": verdict.replan},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if verdict.replan:
+                return {
+                    "reply": None,
+                    "chat_reply": None,
+                    "intent": TOOL if state.get("recent_observation_ids") else CHAT,
+                    "finish_reason": None,
+                    "replan": True,
+                    "task_status": "running",
+                    "chain_stop": {"reason": "verify_failed", "message": verdict.reason},
+                }
+            return {
+                "reply": {
+                    "type": "markdown",
+                    "content": f"我需要再确认一下：{verdict.reason} 请补充说明或换个说法。",
+                    "data": None,
+                },
+                "history": (state.get("history") or []) + [
+                    {"role": "user", "content": state.get("message") or ""},
+                    {"role": "assistant", "content": verdict.reason},
+                ],
+            }
+
     emit = ctx.delta()
     if emit is not None and not ctx.streamed and reply.get("content"):
         emit(reply["content"])  # 确定性回复 / 工具结果一次性推送；模型已流式推过正文则跳过
         ctx.mark_reply_streamed()
     turn = [{"role": "user", "content": state.get("message") or ""},
             {"role": "assistant", "content": _history_summary(state, reply, ctx)}]
-    return {"reply": reply, "history": (state.get("history") or []) + turn}
+    out = {"reply": reply, "history": (state.get("history") or []) + turn}
+    try:
+        snap = public_todos(state.get("todos"))
+        if snap:
+            ctx.recorder.event("todo_progress", node_name="respond", metadata={"todos": snap})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def remember(state: TravelState, ctx: RunContext) -> dict:
@@ -3573,8 +3840,16 @@ def _route(state: TravelState) -> str:
     if state.get("finish_reason") and state.get("intent") != TOOL:
         return "respond"
     if state.get("intent") == TOOL and (state.get("tool") or state.get("steps")):
+        if state.get("needs_plan") and not state.get("plan_approved"):
+            return "prepare_plan_confirm"
         return "call_tool"
     return "respond"
+
+
+def _after_plan_prepare(state: TravelState) -> str:
+    if state.get("plan_approved"):
+        return "call_tool"
+    return "wait_plan_confirm"
 
 
 def _after_tool(state: TravelState) -> str:
@@ -3605,6 +3880,8 @@ def _after_handoff(state: TravelState) -> str:
 def build_graph(checkpointer, contexts: Callable[[str], RunContext]):
     g = StateGraph(TravelState)
     g.add_node("understand", _traced("understand", understand, contexts))
+    g.add_node("prepare_plan_confirm", _traced("prepare_plan_confirm", prepare_plan_confirm, contexts))
+    g.add_node("wait_plan_confirm", _traced("wait_plan_confirm", wait_plan_confirm, contexts))
     g.add_node("call_tool", _traced("call_tool", call_tool, contexts))
     g.add_node("human_handoff", _traced("human_handoff", human_handoff, contexts))
     g.add_node("respond", _traced("respond", respond, contexts))
@@ -3612,8 +3889,18 @@ def build_graph(checkpointer, contexts: Callable[[str], RunContext]):
     g.add_edge(START, "understand")
     g.add_conditional_edges(
         "understand", _route,
-        {"call_tool": "call_tool", "respond": "respond", "understand": "understand"},
+        {
+            "call_tool": "call_tool",
+            "prepare_plan_confirm": "prepare_plan_confirm",
+            "respond": "respond",
+            "understand": "understand",
+        },
     )
+    g.add_conditional_edges(
+        "prepare_plan_confirm", _after_plan_prepare,
+        {"call_tool": "call_tool", "wait_plan_confirm": "wait_plan_confirm"},
+    )
+    g.add_edge("wait_plan_confirm", "call_tool")
     g.add_conditional_edges(
         "call_tool", _after_tool,
         {"human_handoff": "human_handoff", "call_tool": "call_tool",
@@ -3623,6 +3910,10 @@ def build_graph(checkpointer, contexts: Callable[[str], RunContext]):
         "human_handoff", _after_handoff,
         {"call_tool": "call_tool", "understand": "understand", "respond": "respond"},
     )
-    g.add_edge("respond", "remember")
+    g.add_conditional_edges(
+        "respond",
+        lambda s: "understand" if s.get("replan") else "remember",
+        {"understand": "understand", "remember": "remember"},
+    )
     g.add_edge("remember", END)
     return g.compile(checkpointer=checkpointer)

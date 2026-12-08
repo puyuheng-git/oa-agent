@@ -256,7 +256,21 @@ npm run dev
 | `GET` | `/v1/chat/files/{file_id}` | 本人下载已发送附件 |
 | `GET` | `/v1/chat/runs/{run_id}` | 转人工后轮询结果 |
 | `GET/DELETE` | `/v1/chat/memory…` | 长期记忆 |
-| `POST` | `/v1/chat/confirmations/{task_id}` | 员工确认写操作 |
+| `POST` | `/v1/chat/confirmations/{task_id}` | 员工确认写操作 / 执行计划（`confirm_kind=agent_plan`） |
+
+### 控制面配置（工作流发布）
+
+发布快照新增（默认兼容）：
+
+| 键 | 默认 | 含义 |
+|----|------|------|
+| `agent_mode` | `auto` | `auto` 多步/写先计划；`plan_first` 总是先确认；`execute` 跳过计划闸 |
+| `skill_gate_threshold` | `35` | Skill 硬门禁匹配阈值（0～100） |
+| `todo_strict` | `false` | 未完成 Todo 禁止成功收尾 |
+| `verify_before_respond` | `true` | 最终回复前证据校验 |
+| `subagent_type_overrides` | `{}` | 如 `{"sheet":{"max_rounds":9}}` |
+
+子 Agent 类型：`page` / `general` / `explore` / `sheet` / `verify`（只读，禁止嵌套）。进度快照可含 `todos`；计划确认卡 `data.plan_text` / `confirm_kind=agent_plan`。
 | `GET/POST` | `/v1/chat/workflows…` | 固定 Workflow 目录与启动 |
 
 附件约束（摘要）：单次最多 5 个、单文件 ≤20MB；类型含 xlsx/xls/docx/pdf/md/csv 与常见图片；可仅附件无正文发送。

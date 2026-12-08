@@ -1136,6 +1136,10 @@ def confirm_write(
     if interrupt_value is None or interrupt_value.get("task_id") != task_id:
         raise AppError(409, "CONFIRMATION_NOT_RESUMABLE", "无法恢复确认流程，请重新发起")
     payload = interrupt_value.get("payload") or {}
+    is_agent_plan = (
+        interrupt_value.get("confirm_kind") == "agent_plan"
+        or (isinstance(payload, dict) and payload.get("kind") == "agent_plan")
+    )
     if decision == "reject":
         try:
             with rt.session() as db, db.begin():
@@ -1147,7 +1151,11 @@ def confirm_write(
             raise AppError(400, exc.code, exc.message) from exc
         rec = engine.recorder_for_run(run, correlation_id)
         attach_progress(rt, rec)
-        reply = {"type": "markdown", "content": "已取消本次确认，未提交。", "data": None}
+        reply = {
+            "type": "markdown",
+            "content": "已取消本次计划确认，未执行工具。" if is_agent_plan else "已取消本次确认，未提交。",
+            "data": None,
+        }
         final = engine.runs.finish(rec, SUCCEEDED)
         store_reply(rt, rec.run_id, reply)
         return _result(rec, final, reply, True)
@@ -1160,10 +1168,18 @@ def confirm_write(
     rec = engine.recorder_for_run(run, correlation_id)
     attach_progress(rt, rec)
     rec.event("employee_confirm", status=RUNNING, operator_id=f"employee:{session.oa}",
-              metadata={"task_id": task_id})
+              metadata={"task_id": task_id, "confirm_kind": "agent_plan" if is_agent_plan else "write"})
     try:
-        ctx = _build_write_context(rt, rec, session)
-        state = engine.resume_write(ctx, run.thread_id, {"confirmed": True})
+        if is_agent_plan:
+            release = release_for_run(rt, run)
+            ctx = _build_context(
+                rt, rec, session, release.config,
+                message=str(payload.get("message_preview") or ""),
+            )
+            state = engine.resume(ctx, run.thread_id, {"confirmed": True})
+        else:
+            ctx = _build_write_context(rt, rec, session)
+            state = engine.resume_write(ctx, run.thread_id, {"confirmed": True})
     except (ToolError, AppError) as exc:
         code = getattr(exc, "code", "RUN_FAILED")
         final = engine.runs.finish(rec, FAILED, error_code=code, error_summary=exc.message)
@@ -1173,9 +1189,15 @@ def confirm_write(
             getattr(exc, "http_status", None),
         )
     except Exception as exc:  # noqa: BLE001
-        log.exception("写 Workflow 恢复 %s 失败", run.run_id)
+        log.exception("确认恢复失败 run=%s plan=%s", run.run_id, is_agent_plan)
         final = engine.runs.finish(rec, FAILED, error_code="RUN_FAILED", error_summary=f"{type(exc).__name__}: {exc}")
         return _error_reply(rt, rec, "RUN_FAILED", "", True, final)
+    # 主图 resume 后仍可能再次 interrupt（嵌套确认极少见）
+    interrupts = state.get("__interrupt__") if isinstance(state, dict) else None
+    if interrupts:
+        value = interrupts[0].value or {}
+        if value.get("kind") == "user_confirm":
+            return _await_confirmation(rt, rec, value, True)
     reply = state.get("reply") or {"type": "text", "content": "", "data": None}
     final = engine.runs.finish(rec, SUCCEEDED)
     store_reply(rt, rec.run_id, reply)
@@ -1264,22 +1286,36 @@ def _confirm_skill_pack(
 
 
 def _await_confirmation(rt: AppRuntime, rec: RunRecorder, value: dict, tracked: bool) -> dict:
+    engine = rt.engine
+    try:
+        with rt.session() as db, db.begin():
+            engine.runs.transition(rec.run_id, RUNNING, WAITING_CONFIRMATION, db=db)
+    except Exception:  # noqa: BLE001
+        log.exception("转入确认态失败 run_id=%s", rec.run_id)
     preview = value.get("payload") or {}
-    lines = ["请确认是否提交以下行程报销："]
-    if preview.get("expense_id") is not None:
-        lines.append(f"原单号：{preview['expense_id']}")
-    if preview.get("draft_id") is not None:
-        lines.append(f"草稿号：{preview['draft_id']}")
-    if preview.get("total_amount") is not None:
-        lines.append(f"金额：{preview['total_amount']}")
+    if isinstance(preview, dict) and preview.get("kind") == "agent_plan":
+        content = str(preview.get("plan_text") or "请确认是否按计划执行。")
+        confirm_kind = "agent_plan"
+    else:
+        lines = ["请确认是否提交以下行程报销："]
+        if preview.get("expense_id") is not None:
+            lines.append(f"原单号：{preview['expense_id']}")
+        if preview.get("draft_id") is not None:
+            lines.append(f"草稿号：{preview['draft_id']}")
+        if preview.get("total_amount") is not None:
+            lines.append(f"金额：{preview['total_amount']}")
+        content = "\n".join(lines)
+        confirm_kind = "write"
     reply = {
         "type": "confirmation_pending",
-        "content": "\n".join(lines),
+        "content": content,
         "data": {
             "task_id": value.get("task_id"),
             "token": value.get("token"),
             "expire_at": value.get("expire_at"),
             "preview": preview,
+            "confirm_kind": confirm_kind,
+            "plan_text": preview.get("plan_text") if isinstance(preview, dict) else None,
         },
     }
     conversation.record_reply(rt.session, rec.run_id, reply)
