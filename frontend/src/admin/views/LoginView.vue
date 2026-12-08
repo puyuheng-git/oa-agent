@@ -32,14 +32,17 @@ async function submit() {
   try {
     await login(form.username, form.password)
     leaving.value = true
-    // 共用大脑实例：只提亮，尺寸不变
-    brainStage.mode = 'active'
-    setTimeout(() => router.replace((route.query.redirect as string) || '/'), 380)
+    // 登录成功：awaken 闪一下再进主控（尺寸不变，只调亮度/转速）
+    brainStage.mode = 'awaken'
+    setTimeout(() => {
+      brainStage.mode = 'active'
+      router.replace((route.query.redirect as string) || '/')
+    }, 380)
   } catch (e) {
     ElMessage.error(errorMessage(e))
     busy.value = false
     leaving.value = false
-    brainStage.mode = 'dormant'
+    brainStage.mode = 'active'
   }
 }
 </script>
