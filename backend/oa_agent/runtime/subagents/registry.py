@@ -7,8 +7,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from oa_agent.runtime.subagents.types import ALLOWED_TYPES
+
 MAX_PARALLEL = 2
-ALLOWED_TYPES = frozenset({"page", "general"})
 
 
 @dataclass

@@ -148,6 +148,7 @@ class ProgressProjector:
         self.steps = default_steps()
         self.activities: list[dict] = []
         self._activity_by_key: dict[str, dict] = {}
+        self.todos: list[dict] = []
 
     def hydrate(self, snap: dict) -> None:
         """把已持久化的快照灌回投影器，后续事件在此基础上累加。"""
@@ -188,6 +189,9 @@ class ProgressProjector:
                     index[str(name)] = item
             self.activities = copied_acts
             self._activity_by_key = index
+        todos = snap.get("todos")
+        if isinstance(todos, list):
+            self.todos = [dict(t) for t in todos if isinstance(t, dict)]
 
     def snapshot(self) -> dict:
         return {
@@ -198,6 +202,7 @@ class ProgressProjector:
             "progress": self.progress,
             "steps": [dict(s) for s in self.steps],
             "activities": [dict(a) for a in self.activities],
+            "todos": [dict(t) for t in self.todos],
             "updated_at": _iso_now(),
         }
 
@@ -233,6 +238,11 @@ class ProgressProjector:
                 self._set_step("understand", "running")
             elif et == "subagent_progress":
                 self._on_subagent_progress(event)
+            elif et == "todo_progress":
+                meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+                todos = meta.get("todos")
+                if isinstance(todos, list):
+                    self.todos = [dict(t) for t in todos if isinstance(t, dict)]
             return self.snapshot()
 
     def _set_step(self, step_id: str, status: str) -> None:

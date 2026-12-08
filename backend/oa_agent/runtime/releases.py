@@ -26,8 +26,15 @@ log = logging.getLogger(__name__)
 DRAFT, VALIDATED, PUBLISHED = "draft", "validated", "published"
 PUBLISH, ROLLBACK = "publish", "rollback"
 
-BASIC, DIALOG, MEMORY, OUTPUT, ROUTING = "基础", "对话与角色", "多轮对话与会话压缩", "工具串联与输出", "工具路由"
-GROUPS = (BASIC, DIALOG, MEMORY, OUTPUT, ROUTING)
+BASIC, DIALOG, MEMORY, OUTPUT, ROUTING, CONTROL = (
+    "基础", "对话与角色", "多轮对话与会话压缩", "工具串联与输出", "工具路由", "控制面",
+)
+GROUPS = (BASIC, DIALOG, MEMORY, OUTPUT, ROUTING, CONTROL)
+AGENT_MODE_OPTIONS = [
+    {"value": "auto", "label": "自动（多步/写操作先出计划）"},
+    {"value": "plan_first", "label": "始终先计划再执行"},
+    {"value": "execute", "label": "直接执行（跳过计划闸）"},
+]
 
 ROUTING_MODE_OPTIONS = [
     {"value": "legacy_prompt", "label": "提示词海选（兼容/待迁移）"},
@@ -175,6 +182,18 @@ FIELDS = (
      "help": "是否把「怎么选出这个 Tool」记进运行事件，供「调用过程」页查看与统计。"
              "开启写开始/阶段/决定/澄清（只含名称、分数、耗时）；关闭则统计页模式占比等能力降级。"
              "排障与验收时请保持开启"},
+    {"key": "agent_mode", "group": CONTROL, "label": "执行模式", "kind": "enum",
+     "options": AGENT_MODE_OPTIONS,
+     "help": "auto：单步只读直接跑，多步或写副作用先出计划请员工确认；"
+             "plan_first：凡要调工具都先确认计划；execute：跳过计划闸（业务写确认令牌仍可能单独弹出）"},
+    {"key": "skill_gate_threshold", "group": CONTROL, "label": "Skill 硬门禁阈值", "kind": "int",
+     "min": 0, "max": 100, "unit": "",
+     "help": "0～100 百分制，默认 35。员工话术与 Skill description/关键词匹配分达到阈值则强制注入/加载。"
+             "过大易漏匹配，过小易误拦工具。可用 /name 强制指定 Skill"},
+    {"key": "todo_strict", "group": CONTROL, "label": "Todo 严格收尾", "kind": "bool",
+     "help": "开启后，若运行内仍有 pending/in_progress 的 Todo，禁止当作任务已成功结束"},
+    {"key": "verify_before_respond", "group": CONTROL, "label": "完成前证据校验", "kind": "bool",
+     "help": "开启后，最终回复前检查「已导出/已提交」等硬声明与业务数字是否有本轮工具证据；失败则重规划或追问"},
 )
 FIELD_MAP = {f["key"]: f for f in FIELDS}
 # 旧版本配置里的字段：仍可校验通过，运行时忽略（可"Skill 改由「Skill 管理」决定）
@@ -224,6 +243,12 @@ def validate_content(db: Session, tenant_id: str, content: dict) -> list[str]:
         errors.append("确定性未命中回退不能设为 deterministic_first")
     if content.get("tool_routing_mode") == "deterministic_first" and fallback == "deterministic_first":
         errors.append("确定性优先的回退模式不能指向自身")
+    mode = content.get("agent_mode")
+    if mode is not None and mode not in ("auto", "plan_first", "execute"):
+        errors.append("执行模式只能是 auto / plan_first / execute")
+    overrides = content.get("subagent_type_overrides")
+    if overrides is not None and not isinstance(overrides, dict):
+        errors.append("子 Agent 类型覆盖必须是对象")
     return errors
 
 

@@ -1,8 +1,15 @@
-"""子 Agent 工具白名单：窄于主 Agent；禁止嵌套 subagent_*；general 仅只读。"""
+"""子 Agent 工具白名单：窄于主 Agent；禁止嵌套 subagent_*；专精类型只读。"""
 
 from __future__ import annotations
 
 from typing import Iterable
+
+from oa_agent.runtime.subagents.types import (
+    ALLOWED_TYPES,
+    GENERAL_READ_BUILTINS,
+    PAGE_EXTRA_ALLOW,
+    resolve_type_spec,
+)
 
 # 子 Agent 不得再开子 Agent
 SUBAGENT_BUILTIN_IDS = frozenset({
@@ -27,32 +34,8 @@ BLOCKED_FOR_SUBAGENT = frozenset({
     "builtin.skill_update",
     "builtin.fs_write",
     "builtin.http",
-    "builtin.web_search",
     "builtin.cron",
 }) | SUBAGENT_TOOL_NAMES
-
-# page：以材料为主，允许极窄只读补数
-PAGE_EXTRA_ALLOW = frozenset({
-    "builtin.time",
-    "builtin.calc",
-    "builtin.sheet_profile",
-    "builtin.sheet_query",
-    "builtin.skill",
-    "builtin.skill_read",
-    "builtin.memory",
-})
-
-# general：主侧可见工具中的只读子集（再减去 BLOCKED）
-GENERAL_READ_BUILTINS = frozenset({
-    "builtin.time",
-    "builtin.calc",
-    "builtin.sheet_profile",
-    "builtin.sheet_query",
-    "builtin.skill",
-    "builtin.skill_read",
-    "builtin.memory",
-    "builtin.fs_read",
-})
 
 
 def is_write_effect(spec) -> bool:
@@ -65,11 +48,17 @@ def is_write_effect(spec) -> bool:
 def filter_tools_for_subagent(
     type_name: str,
     parent_tools: dict,
+    *,
+    overrides: dict | None = None,
 ) -> dict:
     """从主 Agent 候选工具中筛出子 Agent 可用集。
 
     parent_tools: name -> (ToolSpec, SkillState|None)，与 RunContext.tools() 同形。
     """
+    try:
+        spec_t = resolve_type_spec(type_name, overrides)
+    except ValueError:
+        spec_t = resolve_type_spec("general", overrides)
     out: dict = {}
     for name, pair in (parent_tools or {}).items():
         spec = pair[0] if isinstance(pair, tuple) else pair
@@ -80,17 +69,11 @@ def filter_tools_for_subagent(
             continue
         if is_write_effect(spec):
             continue
-        if type_name == "page":
-            if name.startswith("builtin.") and name not in PAGE_EXTRA_ALLOW:
+        if name.startswith("builtin."):
+            if name not in spec_t.builtin_allow:
                 continue
-            # 非 builtin 的业务只读 Tool 也允许（合同已滤写）
-        elif type_name == "general":
-            if name.startswith("builtin.") and name not in GENERAL_READ_BUILTINS:
-                continue
-        else:
-            # 未知类型：仅内置只读白名单
-            if name not in GENERAL_READ_BUILTINS:
-                continue
+        elif not spec_t.allow_non_builtin_read:
+            continue
         out[name] = pair
     return out
 
@@ -102,3 +85,16 @@ def describe_allowlist(type_name: str, names: Iterable[str]) -> str:
     preview = "、".join(items[:12])
     more = f" 等 {len(items)} 个" if len(items) > 12 else ""
     return f"类型 {type_name} 可用只读工具：{preview}{more}。写操作请 status=need_parent 交回主 Agent。"
+
+
+__all__ = [
+    "ALLOWED_TYPES",
+    "BLOCKED_FOR_SUBAGENT",
+    "GENERAL_READ_BUILTINS",
+    "PAGE_EXTRA_ALLOW",
+    "SUBAGENT_BUILTIN_IDS",
+    "SUBAGENT_TOOL_NAMES",
+    "describe_allowlist",
+    "filter_tools_for_subagent",
+    "is_write_effect",
+]

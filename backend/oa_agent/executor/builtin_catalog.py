@@ -249,7 +249,12 @@ BUILTIN_MODEL_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
         ),
     },
     "sys.subagent_spawn": {
-        "type": _p("类型", "page 或 general", required=True, enum=("page", "general")),
+        "type": _p(
+            "类型",
+            "page / general / explore / sheet / verify",
+            required=True,
+            enum=("page", "general", "explore", "sheet", "verify"),
+        ),
         "goal": _p("任务目标", "子 Agent 要完成的事", required=True),
         "input": _p("材料", "页面快照、摘录或其它只读上下文"),
         "label": _p("显示名", "任务检查器展示用，可选"),

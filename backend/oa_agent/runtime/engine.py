@@ -63,6 +63,13 @@ def _fresh_turn_input(run_id: str, message: str, attachment_ids: list[str] | Non
         "tool": None,
         "params": {},
         "missing": [],
+        "todos": [],
+        "plan_approved": False,
+        "needs_plan": False,
+        "confirm_payload": None,
+        "confirm_task_id": None,
+        "confirm_token": None,
+        "confirm_expire_at": None,
     }
 
 
