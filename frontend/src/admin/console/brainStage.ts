@@ -18,7 +18,8 @@ export interface BrainNodeView {
 
 export const brainStage = reactive({
   mood: 'unknown' as Mood,
-  mode: 'dormant' as CoreMode,
+  /** 登录页也用 active，保留 Bloom/粒子辉光；勿用 dormant 否则看起来像「特效没了」 */
+  mode: 'active' as CoreMode,
   activity: 0,
   paused: false,
   layouts: [] as NodeLayout[],
@@ -39,9 +40,9 @@ export function emitBrainNodeClick(key: string) {
   nodeClick?.(key)
 }
 
-/** 回到登录态：清卫星、待命模式（大脑实例不销毁） */
+/** 回到登录态：清卫星、保持展示亮度（大脑实例不销毁） */
 export function resetBrainForLogin() {
-  brainStage.mode = 'dormant'
+  brainStage.mode = 'active'
   brainStage.paused = false
   brainStage.activity = 0
   brainStage.layouts = []
