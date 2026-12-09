@@ -44,7 +44,12 @@ _VAGUE_FAILURE_RE = re.compile(
 )
 _NOT_FOUND_HINT_RE = re.compile(r"不存在|未找到|找不到|无此|没有该|无数据|not\s*found", re.I)
 _FORBIDDEN_HINT_RE = re.compile(r"权限|无权|不允许|禁止|forbidden|permission|denied", re.I)
-_LOGIN_HINT_RE = re.compile(r"请登录|未登录|请重新从\s*OA|登录已过期|重新打开", re.I)
+# 含 open-oa Error::USER_INVALID_LOGIN_AUTHORIZATION「登录授权失效，请切换tab页重新拉去授权！」
+_LOGIN_HINT_RE = re.compile(
+    r"请登录|未登录|请重新从\s*OA|登录已过期|重新打开|"
+    r"登录授权失效|授权失效|重新拉[取去]授权|重新拉取授权",
+    re.I,
+)
 
 
 def looks_like_login_hint(text: str) -> bool:
@@ -63,9 +68,14 @@ def employee_facing_error(
         return None
     text = (hint or "").strip()
     if _NOT_FOUND_HINT_RE.search(text) or http_status == 404:
-        return "未找到该报销单，请核对单号是否正确。"
+        # 通用未找到：勿写死报销单（部门/档案类 Tool 也会 404）
+        if "报销" in text:
+            return "未找到该报销单，请核对单号是否正确。"
+        return "未找到对应数据，请核对查询条件或联系管理员检查接口配置。"
     if _FORBIDDEN_HINT_RE.search(text) or http_status == 403:
-        return "你没有权限查看该报销单。"
+        if "报销" in text:
+            return "你没有权限查看该报销单。"
+        return "你没有权限查看该数据。"
     if code == "OFFICE_TOKEN_EXPIRED" or looks_like_login_hint(text) or http_status == 401:
         return None  # 交由 messages.office_token_expired / 企微续期重试
     if text and not _VAGUE_FAILURE_RE.match(text):

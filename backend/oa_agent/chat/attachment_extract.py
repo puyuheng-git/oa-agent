@@ -70,6 +70,8 @@ def extract_upload(filename: str, data: bytes) -> Extracted:
         return _extract_xls(data)
     if extension == "docx":
         return _extract_docx(data)
+    if extension == "doc":
+        return _extract_doc(data)
     if extension == "pdf":
         return _extract_pdf(data)
     raise AdmitError(MSG_TYPE)
@@ -389,6 +391,127 @@ def _iter_docx_blocks(document: Document):
             yield Paragraph(child, document)
         elif child.tag == qn("w:tbl"):
             yield Table(child, document)
+
+
+def _extract_doc(data: bytes) -> Extracted:
+    """旧版 .doc：OLE Word / 误标 docx / RTF。"""
+    try:
+        if data.startswith(b"PK\x03\x04"):
+            return _read_docx(data)
+        if data.lstrip().startswith(b"{\\rtf"):
+            return _read_rtf_as_text(data)
+        return _read_ole_doc(data)
+    except (MemoryError, AdmitError):
+        raise
+    except Exception:
+        return _unreadable()
+
+
+def _read_rtf_as_text(data: bytes) -> Extracted:
+    import re
+
+    raw = None
+    for encoding in ("utf-8", "gbk", "latin-1"):
+        try:
+            raw = data.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if raw is None:
+        return _unreadable()
+    # 去掉控制字与花括号，保留可读正文（足够做摘要/问答）
+    text = re.sub(r"\\'[0-9a-fA-F]{2}", " ", raw)
+    text = re.sub(r"\\[a-zA-Z]+\d* ?", " ", text)
+    text = re.sub(r"[{}]", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+    if not text:
+        return _blank(NO_PAGE_TEXT)
+    return Extracted(
+        text=text,
+        profile=_cap_profile(text[:400]),
+        sheets=[],
+        pages=[],
+        width=0,
+        height=0,
+        image_png=None,
+        unreadable=None,
+    )
+
+
+def _read_ole_doc(data: bytes) -> Extracted:
+    import olefile
+
+    if not olefile.isOleFile(io.BytesIO(data)):
+        return _unreadable()
+    with olefile.OleFileIO(io.BytesIO(data)) as ole:
+        if not ole.exists("WordDocument"):
+            return _unreadable()
+        stream = ole.openstream("WordDocument").read()
+    text = _ole_word_text(stream)
+    if not text.strip():
+        return _blank(NO_PAGE_TEXT)
+    return Extracted(
+        text=text,
+        profile=_cap_profile(text[:400]),
+        sheets=[],
+        pages=[],
+        width=0,
+        height=0,
+        image_png=None,
+        unreadable=None,
+    )
+
+
+def _ole_word_text(stream: bytes) -> str:
+    """从 WordDocument 流中回收 UTF-16LE 可读片段（无完整 FIB 解析，覆盖常见公文正文）。"""
+    chunks: list[str] = []
+    i = 0
+    n = len(stream)
+    while i + 3 < n:
+        if stream[i + 1] == 0 and 32 <= stream[i] < 127:
+            start = i
+            chars: list[str] = []
+            while i + 1 < n and stream[i + 1] == 0 and (stream[i] in (9, 10, 13) or 32 <= stream[i] < 127):
+                chars.append(chr(stream[i]))
+                i += 2
+            piece = "".join(chars).strip()
+            if len(piece) >= 4:
+                chunks.append(piece)
+            if i == start:
+                i += 2
+            continue
+        # 中文等非 ASCII：连续的合法 UTF-16LE 码元
+        if i + 1 < n and stream[i + 1] != 0:
+            start = i
+            try:
+                end = start
+                while end + 1 < n:
+                    code = stream[end] | (stream[end + 1] << 8)
+                    if code in (9, 10, 13) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD:
+                        end += 2
+                        continue
+                    break
+                if end - start >= 8:
+                    piece = stream[start:end].decode("utf-16-le", errors="ignore").strip()
+                    if len(piece) >= 2:
+                        chunks.append(piece)
+                i = max(end, start + 2)
+                continue
+            except Exception:
+                i += 2
+                continue
+        i += 1
+    # 去重保序
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for piece in chunks:
+        if piece in seen:
+            continue
+        seen.add(piece)
+        ordered.append(piece)
+    return "\n".join(ordered)
 
 
 def _extract_docx(data: bytes) -> Extracted:

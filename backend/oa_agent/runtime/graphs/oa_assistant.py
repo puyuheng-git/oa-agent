@@ -85,11 +85,10 @@ _PAGE_SNAPSHOT_END = "<!-- /OA_PAGE_SNAPSHOT_V1 -->"
 EXPORT_HINT = (
     "\n- 员工要求导出、下载、保存为文件、发文件/表格时，必须调用工具 builtin.export，"
     "不要只用文字声称已经导出，也不要回复「还没有可导出的内容」。"
-    "content 必须填写完整可写入文件的正文（按用户要求整理/汇总；表格用 CSV：首行表头）；"
-    "若正文来自查询结果，先调用对应查询工具，再在同轮 steps 里用 "
-    '{"content":{"$from_step":1}} 交给 builtin.export；'
-    "多份结果需要汇总时，把汇总后的完整正文写入 content；"
-    "content 必须是本轮整理结果或 {\"$from_step\":N}；不要假定系统会自动塞入上一轮回复；"
+    "若本轮已有查询/工具步骤，export 的 content 必须用 {\"$from_step\":N} 引用该步结果，"
+    "禁止把思考过程、计划说明或英文推理写入 content；"
+    "仅当没有可引用步骤、且员工明确给出要写入的正文时，才直接填 content（表格用 CSV：首行表头）；"
+    "多份结果需要汇总时，先整理成完整正文再写入 content，或分步 $from_step；"
     "filename 可省略，用户没指定时不要填「导出.xlsx」。\n"
 )
 
@@ -925,16 +924,35 @@ def _wants_export(message: str) -> bool:
     return bool(_EXPORT_RE.search(_employee_message_text(message)))
 
 
+def _export_visible_text(raw: str | None) -> str:
+    """导出用可见正文：只剥模型思考包裹，不做关键词黑名单。"""
+    from oa_agent.runtime.llm import _strip_think_blocks, peel_think_wrap
+
+    text = _strip_think_blocks(raw or "").strip()
+    if not text:
+        return ""
+    _, body = peel_think_wrap(text)
+    return (body or text).strip()
+
+
 def _named_export_args(content, message: str, *, title: str | None = None) -> dict:
     """用户指定了文件名就用那个；否则按标题和正文命名。查询结果尚未出来时只记下标题。"""
     from oa_agent.executor.xlsx_export import suggest_export_filename
 
-    args: dict = {"content": content}
+    body = content
+    if isinstance(content, str):
+        body = _export_visible_text(content) or None
+    if isinstance(content, str) and body is None:
+        args: dict = {}
+        if title:
+            args["_title"] = title
+        return args
+    args = {"content": body if body is not None else content}
     named = _user_export_filename(message)
     if named:
         args["filename"] = named
-    elif isinstance(content, str) and content.strip():
-        args["filename"] = suggest_export_filename(content, title=title)
+    elif isinstance(body, str) and body.strip():
+        args["filename"] = suggest_export_filename(body, title=title)
     elif title:
         args["_title"] = title
     return args
@@ -948,8 +966,8 @@ _WEAK_EXPORT_CHAT = re.compile(
 
 
 def _is_substantive_export_text(text: str | None) -> bool:
-    """过滤口头应承/错误提示，避免盖过真实表格数据。"""
-    body = (text or "").strip()
+    """过滤口头应承/错误提示；思考段先剥再判断。"""
+    body = _export_visible_text(text)
     if not body:
         return False
     if body.startswith(("还没有可导出", "没能完成", "上一步没有", "暂不支持")):
@@ -1021,16 +1039,16 @@ def _normalize_export_params(params: dict) -> dict:
 
 
 def _model_export_payload_ready(params: dict) -> bool:
-    """模型已给出可执行的导出载荷（content / $from_step / headers|rows）。"""
+    """模型已给出可执行的导出载荷（$from_step / headers|rows / 可见 content）。"""
     content = params.get("content")
-    if isinstance(content, str) and content.strip():
-        return True
     if isinstance(content, dict) and "$from_step" in content:
         return True
     if isinstance(params.get("headers"), list) or isinstance(params.get("rows"), list):
         return True
     if _json_list_arg(params.get("headers")) is not None or _json_list_arg(params.get("rows")) is not None:
         return True
+    if isinstance(content, str):
+        return bool(_export_visible_text(content))
     return False
 
 
@@ -1326,7 +1344,27 @@ def _texts_from_step_results(results: list[dict]) -> list[str]:
     return out
 
 
+def _observation_export_text(content, results: list[dict]) -> str:
+    """从 $from_step 或本轮 step_results 取可导出正文（观测优先）。"""
+    if isinstance(content, dict) and "$from_step" in content:
+        try:
+            index = int(content["$from_step"])
+        except (TypeError, ValueError):
+            index = 0
+        prev = results[index - 1] if 1 <= index <= len(results) else None
+        text = _step_as_export_text(prev)
+        if text:
+            return text
+    parts = _texts_from_step_results(results)
+    if len(parts) == 1:
+        return parts[0]
+    if parts:
+        return "\n\n".join(f"## 结果{i}\n{part}" for i, part in enumerate(parts, start=1))
+    return ""
+
+
 def _expand_export_args(name: str, args: dict, results: list[dict]) -> dict | None:
+    """导出参数展开：有工具观测时优先用观测；模型自由文本仅作无观测时的回退。"""
     if name != EXPORT_TOOL:
         return args
     from oa_agent.executor.xlsx_export import suggest_export_filename
@@ -1335,28 +1373,16 @@ def _expand_export_args(name: str, args: dict, results: list[dict]) -> dict | No
     title = args.get("_title") if isinstance(args.get("_title"), str) else None
     out = {key: value for key, value in args.items() if key != "_title"}
 
-    if isinstance(content, str) and content.strip():
-        return out
-
-    text = ""
-    if isinstance(content, dict) and "$from_step" in content:
-        try:
-            index = int(content["$from_step"])
-        except (TypeError, ValueError):
-            index = 0
-        prev = results[index - 1] if 1 <= index <= len(results) else None
-        text = _step_as_export_text(prev)
-    if not text:
-        # 空 content / 指定步无数据：汇总本轮已有步骤结果
-        parts = _texts_from_step_results(results)
-        if len(parts) == 1:
-            text = parts[0]
-        elif parts:
-            text = "\n\n".join(f"## 结果{i}\n{part}" for i, part in enumerate(parts, start=1))
+    # 根因修复：观测数据优先于模型自写 content，避免把思考/计划导出成业务文件
+    obs_text = _observation_export_text(content, results)
+    model_text = _export_visible_text(content) if isinstance(content, str) else ""
+    text = obs_text or model_text
     if not text:
         return None
+
     out["content"] = text
     if not str(out.get("filename") or "").strip():
+        # 有标题或观测时用其命名；勿用未剥思考的模型原文首行
         out["filename"] = suggest_export_filename(text, title=title)
     return out
 
@@ -1422,6 +1448,23 @@ def _attachment_export_store(ctx: RunContext):
     if callable(factory):
         return factory()
     return None
+
+
+def _attachment_names_for_gate(state: TravelState, ctx: RunContext) -> list[str]:
+    """收集本轮附件文件名，供 Skill 门禁按扩展名匹配 pack.name。"""
+    names: list[str] = []
+    for item in state.get("thread_files") or []:
+        if isinstance(item, dict):
+            name = str(item.get("filename") or item.get("name") or "").strip()
+            if name:
+                names.append(name)
+        elif isinstance(item, str) and item.strip():
+            names.append(item.strip())
+    for row in _sent_upload_rows(ctx):
+        name = str(row.get("filename") or "").strip()
+        if name:
+            names.append(name)
+    return names
 
 
 def _sent_upload_rows(ctx: RunContext) -> list[dict]:
@@ -1937,13 +1980,15 @@ def understand(state: TravelState, ctx: RunContext) -> dict:
     from oa_agent.runtime import skill_gate as skill_gate_mod
 
     loaded_names = list(getattr(ctx, "_skill_loaded_names", None) or [])
+    attach_names = _attachment_names_for_gate(state, ctx)
     gate = skill_gate_mod.evaluate(
         message=message,
         packs=ctx.skill_packs or [],
         forced_skill_content=ctx.forced_skill_content or "",
         already_loaded=loaded_names,
         config=ctx.config,
-        has_attachments=bool(state.get("attachment_ids") or state.get("thread_files")),
+        has_attachments=bool(state.get("attachment_ids") or state.get("thread_files") or attach_names),
+        attachment_names=attach_names,
     )
     ctx.skill_gate = gate
     try:
@@ -2201,7 +2246,7 @@ def _understand(state: TravelState, ctx: RunContext, tools: dict) -> dict:
             ctx.skill_packs or [],
             message,
             forced_skill_content=ctx.forced_skill_content or "",
-            has_attachments=bool(state.get("attachment_ids")),
+            has_attachments=bool(state.get("attachment_ids") or state.get("thread_files")),
         )
         skills_block = (tools_block + ("\n" + packs_block if packs_block else "")).strip() or NO_TOOLS
         fmt = {
@@ -2834,11 +2879,17 @@ def call_tool(state: TravelState, ctx: RunContext) -> dict:
 
     gate = getattr(ctx, "skill_gate", None)
     if gate is None:
+        # 与 understand 对齐：附件文件名 + 本轮已加载名，避免兜底重算丢上下文
+        loaded_names = list(getattr(ctx, "_skill_loaded_names", None) or [])
+        attach_names = _attachment_names_for_gate(state, ctx)
         gate = skill_gate_mod.evaluate(
             message=str(state.get("message") or ""),
             packs=ctx.skill_packs or [],
             forced_skill_content=ctx.forced_skill_content or "",
+            already_loaded=loaded_names,
             config=ctx.config,
+            has_attachments=bool(state.get("attachment_ids") or state.get("thread_files") or attach_names),
+            attachment_names=attach_names,
         )
         ctx.skill_gate = gate
     skill_arg = None

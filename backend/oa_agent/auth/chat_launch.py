@@ -286,9 +286,9 @@ def load_session_by_key(kv: KV, key: str | None) -> ChatSession | None:
 
 
 def refresh_session(kv: KV, ticket: str, session: ChatSession, client_factory, gateway_secret: str | None,
-                    policy: LaunchPolicy = DEFAULT_POLICY) -> int:
-    """续期 ticket；员工 token 临近过期时以会话中的 oa 重新 mint（身份已由 ticket 证明）。"""
-    if session.token_expires_at - int(time.time()) < policy.remint_before:
+                    policy: LaunchPolicy = DEFAULT_POLICY, *, force_remint: bool = False) -> int:
+    """续期 ticket；员工 token 临近过期（或 force_remint）时以会话中的 oa 重新 mint。"""
+    if force_remint or session.token_expires_at - int(time.time()) < policy.remint_before:
         session.office_token, session.token_expires_at = _mint(client_factory(), session.oa, gateway_secret)
     ttl = _ttl_for(session, policy)
     kv.set(_ticket_key(ticket), _session_payload(session), ttl)

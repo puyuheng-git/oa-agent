@@ -49,6 +49,17 @@ def safe_filename(raw: object, *, default: str = "导出", ext: str = "txt") -> 
     return name[:80]
 
 
+def sanitize_export_content(content: str | None) -> str:
+    """剥模型思考包裹后的可见正文（与对话路径同一套 peel，无业务关键词黑名单）。"""
+    from oa_agent.runtime.llm import _strip_think_blocks, peel_think_wrap
+
+    text = _strip_think_blocks(content or "").strip()
+    if not text:
+        return ""
+    _, body = peel_think_wrap(text)
+    return (body or text).strip()
+
+
 def _looks_like_authored_html(text: str) -> bool:
     """模型已写出的网页，不能再按逗号拆成表格（CSS 的 font-family 等会被切碎）。"""
     sample = (text or "").lstrip()[:4000].lower()

@@ -153,9 +153,14 @@ def _first_text(content: str) -> str:
 
 
 def suggest_export_filename(content: str, title: str | None = None) -> str:
-    """Name a file from its title, an identifier, column headers, or the first line."""
-    pairs = _record_pairs(content)
-    headers, rows = table_from_content(content)
+    """优先标题/标识列/表头命名；仅无结构时才用正文首行（调用方应先剥思考段）。"""
+    from oa_agent.runtime.llm import _strip_think_blocks, peel_think_wrap
+
+    visible = _strip_think_blocks(content or "").strip()
+    _, peeled = peel_think_wrap(visible)
+    visible = (peeled or visible).strip()
+    pairs = _record_pairs(visible)
+    headers, rows = table_from_content(visible)
     single = bool(pairs) or len(rows) == 1
     ident = _ident_from_pairs(pairs) if pairs else (_ident_from_row(headers, rows[0]) if len(rows) == 1 else "")
     stem = _clean_stem(title)
@@ -167,8 +172,11 @@ def suggest_export_filename(content: str, title: str | None = None) -> str:
             stem = ident
         elif useful:
             stem = _clean_stem("-".join(useful[:3]))
+        elif pairs or headers:
+            # 有结构但无好标题时仍用表结构，不用自由文本首行
+            stem = _clean_stem("-".join(useful[:3])) if useful else ""
         else:
-            stem = _clean_stem(_first_text(content))
+            stem = ""
     return export_filename(stem or "导出")
 
 
