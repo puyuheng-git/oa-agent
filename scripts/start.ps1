@@ -36,6 +36,9 @@ $env:OA_AGENT_ROLE = $Role
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "未找到 uv：请先安装 https://docs.astral.sh/uv/" }
 
+# 慢网下 PyPI 拉包易超时（如 olefile）；未设置时默认 120s
+if (-not $env:UV_HTTP_TIMEOUT) { $env:UV_HTTP_TIMEOUT = "120" }
+
 Push-Location (Join-Path $Root "backend")
 try {
     uv sync
