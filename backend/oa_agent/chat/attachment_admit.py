@@ -11,12 +11,14 @@ MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_ZIP_ENTRIES = 2000
 MAX_ZIP_UNCOMPRESSED = 50 * 1024 * 1024
 
-MSG_TYPE = '只能上传 Excel、Word、PDF、Markdown、TXT、CSV，以及 png、jpeg、webp、gif 图片'
+MSG_TYPE = '只能上传 Excel（xls/xlsx）、Word（doc/docx）、PDF、Markdown、TXT、CSV，以及 png、jpeg、webp、gif 图片'
 MSG_TOO_MANY = '一次最多 5 个文件'
 MSG_TOO_LARGE = '单个文件不能超过 50MB'
 MSG_EMPTY = '文件是空的'
 
 MediaKind = Literal["image", "document"]
+
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0"
 
 _EXTENSION_META: dict[str, tuple[MediaKind, str]] = {
     "png": ("image", "image/png"),
@@ -30,6 +32,7 @@ _EXTENSION_META: dict[str, tuple[MediaKind, str]] = {
         "document",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ),
+    "doc": ("document", "application/msword"),
     "docx": (
         "document",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -113,7 +116,17 @@ def _validate_payload(ext: str, data: bytes) -> None:
         if not data.startswith(b"%PDF"):
             raise AdmitError(MSG_TYPE)
     elif ext == "xls":
-        if not data.startswith(b"\xd0\xcf\x11\xe0"):
+        if not data.startswith(_OLE_MAGIC):
+            raise AdmitError(MSG_TYPE)
+    elif ext == "doc":
+        # 真·OLE Word、误标扩展名的 docx，或另存为 RTF 的 .doc
+        if data.startswith(_OLE_MAGIC):
+            pass
+        elif data.startswith(b"PK\x03\x04"):
+            _validate_office_zip(data, "word/")
+        elif data.lstrip().startswith(b"{\\rtf"):
+            pass
+        else:
             raise AdmitError(MSG_TYPE)
     elif ext == "xlsx":
         _validate_office_zip(data, "xl/")

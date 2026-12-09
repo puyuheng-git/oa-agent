@@ -229,9 +229,14 @@ class BuiltinRuntime:
         return ExportStore(data_dir=self.data_dir, tenant_id=self.tenant_id)
 
     def _export(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
-        from oa_agent.executor.export_formats import CONTENT_TYPES, encode_export, normalize_format, safe_filename
+        from oa_agent.executor.export_formats import (
+            CONTENT_TYPES, encode_export, normalize_format, safe_filename, sanitize_export_content,
+        )
 
         content = args.get("content")
+        # 与对话路径一致：只剥思考包裹；业务正文来源由 expand 层优先用观测保证
+        if isinstance(content, str):
+            content = sanitize_export_content(content)
 
         def _as_list(value):
             if isinstance(value, list):

@@ -734,13 +734,69 @@ def download_document(file_id: str, request: Request, auth: ChatAuth = Depends(c
     )
 
 
+def _ensure_fresh_office_token(rt, auth: ChatAuth, *, force: bool = False) -> None:
+    """发消息前按 remint_before 续签 office token；force 时强制 remint（对齐企微失败重试）。"""
+    try:
+        chat_launch.refresh_session(
+            rt.kv.current,
+            auth.ticket,
+            auth.session,
+            lambda: office_client(rt),
+            load_settings(rt, "oa").get("gateway_secret"),
+            launch_policy(rt),
+            force_remint=force,
+        )
+    except Exception:  # noqa: BLE001 —— 续签失败不阻断本轮；工具层仍可报 OFFICE_TOKEN_EXPIRED
+        log.warning("message-time office token refresh failed", exc_info=True)
+
+
+def _needs_office_remint(reply: object) -> bool:
+    """与企微渠道一致：error_code 或文案像登录失效时触发强制 remint。"""
+    if not isinstance(reply, dict):
+        return False
+    if reply.get("error_code") == "OFFICE_TOKEN_EXPIRED":
+        return True
+    from oa_agent.integrations.open_oa import looks_like_login_hint
+
+    return looks_like_login_hint(str(reply.get("content") or ""))
+
+
+def _handle_message_with_token_retry(
+    rt,
+    auth: ChatAuth,
+    message: str,
+    correlation_id: str,
+    *,
+    attachment_ids: list | None = None,
+    on_delta=None,
+    on_progress=None,
+) -> dict:
+    """先正常跑一轮；若 office 票被上游拒绝，强制 remint 后再试一次。"""
+    key = chat_launch.session_key(auth.ticket)
+    reply = handle_message(
+        rt, auth.session, message, correlation_id,
+        session_key=key, attachment_ids=attachment_ids,
+        on_delta=on_delta, on_progress=on_progress,
+    )
+    if not _needs_office_remint(reply):
+        return reply
+    _ensure_fresh_office_token(rt, auth, force=True)
+    return handle_message(
+        rt, auth.session, message, f"{correlation_id}:retry",
+        session_key=key, attachment_ids=attachment_ids,
+        on_delta=on_delta, on_progress=on_progress,
+    )
+
+
 @router.post("/messages")
 def post_message(body: MessageIn, request: Request, auth: ChatAuth = Depends(chat_auth)):
     rt = get_runtime(request)
     guard_message(rt, auth.session, body.message, body.client_msg_id, body.attachment_ids)
-    return handle_message(rt, auth.session, body.message.strip(), request.state.request_id,
-                          session_key=chat_launch.session_key(auth.ticket),
-                          attachment_ids=body.attachment_ids)
+    _ensure_fresh_office_token(rt, auth)
+    return _handle_message_with_token_retry(
+        rt, auth, body.message.strip(), request.state.request_id,
+        attachment_ids=body.attachment_ids,
+    )
 
 
 SSE_HEARTBEAT = 15  # 秒：无输出时发注释行，防止代理/负载均衡因空闲断开
@@ -764,6 +820,7 @@ def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depe
 
     rt = get_runtime(request)
     guard_message(rt, auth.session, body.message, body.client_msg_id, body.attachment_ids)
+    _ensure_fresh_office_token(rt, auth)
     session, correlation_id = auth.session, request.state.request_id
     key = chat_launch.session_key(auth.ticket)
 
@@ -794,15 +851,12 @@ def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depe
 
     def work() -> None:
         try:
-            result = handle_message(
-                rt,
-                session,
-                body.message.strip(),
-                correlation_id,
-                session_key=key,
+            # 与同步入口一致：票失效时强制 remint 再跑一轮（delta 可能已推过首轮片段）
+            result = _handle_message_with_token_retry(
+                rt, auth, body.message.strip(), correlation_id,
+                attachment_ids=body.attachment_ids,
                 on_delta=lambda piece: events.put(("delta", {"text": piece})),
                 on_progress=lambda snap: events.put(("progress", snap)),
-                attachment_ids=body.attachment_ids,
             )
             events.put(("done", result))
         except AppError as exc:
