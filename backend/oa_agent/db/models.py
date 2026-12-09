@@ -220,7 +220,7 @@ class RunEvent(Base):
     seq: Mapped[int] = mapped_column(sa.Integer)
     event_type: Mapped[str] = mapped_column(sa.String(32))
     node_name: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
-    status: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)
+    status: Mapped[str | None] = mapped_column(sa.String(24), nullable=True)  # 与 run_status 对齐，含 waiting_confirmation
     occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     duration_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     tool_name: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
