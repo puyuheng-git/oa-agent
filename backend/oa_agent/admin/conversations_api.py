@@ -44,7 +44,9 @@ def _model_call_view(c: ModelCallLog) -> dict:
     return {"call_id": c.call_id, "run_id": c.run_id, "node_name": c.node_name, "provider": c.provider,
             "model": c.model, "messages": c.messages_json, "output_text": c.output_text, "parsed": c.parsed_json,
             "usage": c.usage_json, "status": c.status, "error_summary": c.error_summary,
-            "duration_ms": c.duration_ms, "created_at": _iso(c.created_at)}
+            "duration_ms": c.duration_ms, "ttft_ms": c.ttft_ms, "call_kind": c.call_kind,
+            "subagent_label": c.subagent_label, "subagent_type": c.subagent_type,
+            "subagent_id": c.subagent_id, "created_at": _iso(c.created_at)}
 
 
 def _audit(ctx: AdminCtx, action: str, resource_id: str = "", **after) -> None:

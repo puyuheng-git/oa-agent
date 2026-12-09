@@ -19,11 +19,34 @@ def ensure_registry(ctx: Any) -> SubAgentRegistry:
     return reg
 
 
-def make_ask_json(ctx: Any) -> Callable[[list], dict]:
+def make_ask_json(ctx: Any, record: Any) -> Callable[[list], dict]:
+    """绑定当前子 Agent：思考增量走 emit_subagent_delta，调用标记写入 call_meta。"""
     from oa_agent.runtime.graphs.oa_assistant import _invoke_decision_json
 
     def ask_json(messages: list) -> dict:
-        return _invoke_decision_json(ctx, messages, on_delta=None, on_reply_emitted=None)
+        def on_think(piece: str) -> None:
+            ctx.emit_subagent_delta(
+                subagent_id=record.subagent_id,
+                type_name=record.type,
+                label=record.label or record.type,
+                text=piece,
+            )
+
+        # 四键由 invoke_json 白名单截断到列宽；这里只填当前 record
+        call_meta = {
+            "call_kind": "subagent",
+            "subagent_label": record.label or record.type,
+            "subagent_type": record.type,
+            "subagent_id": record.subagent_id,
+        }
+        return _invoke_decision_json(
+            ctx, messages,
+            on_delta=None,
+            on_reply_emitted=None,
+            on_think=on_think,
+            node_name="subagent",
+            call_meta=call_meta,
+        )
 
     return ask_json
 
@@ -47,7 +70,7 @@ def spawn_and_run(
         ctx=ctx,
         registry=registry,
         record=record,
-        ask_json=make_ask_json(ctx),
+        ask_json=make_ask_json(ctx, record),
         parent_tools=ctx.tools() if hasattr(ctx, "tools") else {},
     )
 
@@ -61,7 +84,7 @@ def message_and_run(ctx: Any, *, subagent_id: str, message: str) -> dict[str, An
         ctx=ctx,
         registry=registry,
         record=record,
-        ask_json=make_ask_json(ctx),
+        ask_json=make_ask_json(ctx, record),
         parent_tools=ctx.tools() if hasattr(ctx, "tools") else {},
         followup=message,
     )
