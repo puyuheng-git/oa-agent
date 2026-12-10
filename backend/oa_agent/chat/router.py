@@ -27,6 +27,7 @@ from oa_agent.chat.service import (
     office_client, setting, skill_menu, start_workflow, user_reply_for, workflow_menu,
 )
 from oa_agent.chat import memory_store
+from oa_agent.chat.document_filters import normalize_document_q, parse_document_created_from
 from oa_agent.chat.threads import (
     create_thread,
     ensure_thread,
@@ -664,6 +665,8 @@ def list_documents(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     origin: Literal["upload", "export"] | None = None,
+    q: str | None = Query(None),
+    created_from: str | None = Query(None),
 ):
     """员工文档中心：本人已发送上传 + 导出文件。"""
     rt = get_runtime(request)
@@ -684,6 +687,14 @@ def list_documents(
                 sa.and_(F.origin == "upload", F.in_message.is_(True)),
             )
         )
+    # 可选文件名模糊、创建时间下界
+    q_norm = normalize_document_q(q)
+    if q_norm:
+        like_pat = f"%{q_norm}%"
+        cond.append(F.filename.like(like_pat))
+    since = parse_document_created_from(created_from)
+    if since is not None:
+        cond.append(F.created_at >= since)
     offset = (page - 1) * page_size
     with rt.session() as db:
         total = db.scalar(sa.select(sa.func.count()).select_from(F).where(*cond)) or 0
