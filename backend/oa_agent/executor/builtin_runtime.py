@@ -380,6 +380,30 @@ class BuiltinRuntime:
             sql=str(args.get("sql") or ""),
         )
 
+    def get_export_by_ticket(self, ticket: str) -> tuple[bytes, str] | None:
+        """仅凭 ticket 读取导出对象（匿名预览/下载）。不删行。"""
+        if not _TICKET_RE.match(ticket or ""):
+            return None
+        store = self._export_store()
+        if store is None or self.session_factory is None:
+            return None
+        try:
+            with self.session_factory() as db:
+                row = db.execute(
+                    sa.select(ExportFile).where(
+                        ExportFile.tenant_id == self.tenant_id,
+                        ExportFile.ticket == ticket,
+                    )
+                ).scalar_one_or_none()
+                if row is None or row.origin != "export":
+                    return None
+                storage, object_key, filename = row.storage, row.object_key, row.filename
+            data = store.get(storage, object_key)
+        except Exception as exc:
+            log.warning("export read failed: %s", type(exc).__name__)
+            return None
+        return data, filename or "导出.txt"
+
     def take_export(self, ticket: str, oa: str) -> tuple[bytes, str] | None:
         """按表登记校验本人后读取对象。不删除行、不删除对象；他人或不存在返回 None。"""
         if not _TICKET_RE.match(ticket or ""):

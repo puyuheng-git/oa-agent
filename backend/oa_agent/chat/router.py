@@ -578,21 +578,30 @@ def refresh(request: Request, auth: ChatAuth = Depends(chat_auth)):
 
 
 @router.get("/exports/{ticket}")
-def download_export(ticket: str, request: Request, auth: ChatAuth = Depends(chat_auth)):
-    """下载本员工的导出文件。不存在或不是本人则 404。"""
+def download_export(ticket: str, request: Request):
+    """匿名下载导出文件；ticket 即能力密钥。不存在则 404。"""
     from oa_agent.executor.builtin_runtime import build_builtin_runtime
 
-    taken = build_builtin_runtime(get_runtime(request)).take_export(ticket, auth.session.oa)
+    taken = build_builtin_runtime(get_runtime(request)).get_export_by_ticket(ticket)
     if taken is None:
         raise AppError(404, "NOT_FOUND", "文件不存在")
     data, filename = taken
     media = "application/octet-stream"
-    if filename.lower().endswith(".xlsx"):
+    lower = filename.lower()
+    if lower.endswith(".xlsx"):
         media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    elif lower.endswith(".docx"):
+        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif lower.endswith(".pdf"):
+        media = "application/pdf"
+    # inline：便于可选的 Office Online / 浏览器内嵌；下载仍可由前端 Blob 另存
     return Response(
         content=data,
         media_type=media,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -728,8 +737,7 @@ def download_document(file_id: str, request: Request, auth: ChatAuth = Depends(c
         if row is None:
             raise AppError(404, "NOT_FOUND", "文件不存在")
         if row.origin == "upload":
-            if row.in_message is not True:
-                raise AppError(404, "NOT_FOUND", "文件不存在")
+            # 与 /files 一致：本人上传即可读（含刚上传尚未 bind 的）
             try:
                 _, data = read_owned(
                     db,

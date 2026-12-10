@@ -126,7 +126,8 @@ def read_owned(
     file_id: str,
 ) -> tuple[ExportFile, bytes]:
     row = _row(db, tenant_id=tenant_id, file_id=file_id)
-    if row is None or row.origin != "upload" or row.in_message is not True or row.oa != oa or not row.sha256:
+    # 允许读本人尚未 bind 进消息的上传（对话刚上传、双击预览时 in_message 仍可能为 false）
+    if row is None or row.origin != "upload" or row.oa != oa or not row.sha256:
         raise _missing()
     try:
         data = read_upload(store, row.storage, row.object_key, row.sha256)
