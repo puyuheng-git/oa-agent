@@ -89,7 +89,12 @@ EXPORT_HINT = (
     "禁止把思考过程、计划说明或英文推理写入 content；"
     "仅当没有可引用步骤、且员工明确给出要写入的正文时，才直接填 content（表格用 CSV：首行表头）；"
     "多份结果需要汇总时，先整理成完整正文再写入 content，或分步 $from_step；"
-    "filename 可省略，用户没指定时不要填「导出.xlsx」。\n"
+    "filename 可省略，用户没指定时不要填「导出.xlsx」。"
+    "格式（format）规则："
+    "若员工已指定格式或文件名扩展名（xlsx/csv/html/md/json/txt），按指定填写；"
+    "若未指定：表格或 headers/rows/CSV 感强用 xlsx；合法 JSON 用 json；Markdown 结构明显用 md；短纯文本用 txt，并直接导出；"
+    "若内容无法明确归类（长叙述、混合内容、多种格式都合理），先用文字询问员工要哪种格式，本轮不要调用 builtin.export；"
+    "自动选定格式并导出成功后，在回复中简短说明实际格式（如「已导出为 Excel（.xlsx）」）。\n"
 )
 
 REPLY_SUMMARY_CHARS = 12000   # 时间线事件摘要上限（事件"TEXT 列），完整回复在对话记录"
