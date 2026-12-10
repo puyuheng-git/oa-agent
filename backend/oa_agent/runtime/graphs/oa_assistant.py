@@ -318,6 +318,7 @@ class RunContext:
     skills: list[SkillState] | None = None   # None：不"Skill 过滤（注册表内全"Tool"
     skill_packs: list[SkillPackState] = field(default_factory=list)  # Agent Skill 包（SKILL.md）
     on_delta: Callable[[str], None] | None = None   # 流式：回复正文的新增片段
+    on_subagent_delta: Callable[[dict], None] | None = None  # 子 Agent 思考增量（SSE subagent_delta）
     streamed: bool = False                          # 本次回复正文是否已经流式输出"
     long_term_memory: str = ""                      # 员工长期记忆注入块（"Checkpoint memory 分开"
     forced_skill_content: str = ""                  # DSH /name 本轮直注的 skill_content
@@ -413,6 +414,17 @@ class RunContext:
 
     def mark_reply_streamed(self) -> None:
         self.streamed = True
+
+    def emit_subagent_delta(self, *, subagent_id: str, type_name: str, label: str, text: str) -> None:
+        """把子 Agent 思考增量交给 SSE；无正文或未接线时忽略。"""
+        if not text or self.on_subagent_delta is None:
+            return
+        self.on_subagent_delta({
+            "subagent_id": subagent_id,
+            "type": type_name,
+            "label": label or type_name,
+            "text": text,
+        })
 
 
 def _cancel_pending_side_effects(state: TravelState, ctx: RunContext) -> None:
@@ -1698,8 +1710,11 @@ def _friendly_chat_after_repair(state: TravelState) -> dict:
 
 
 def _invoke_decision_json(ctx: RunContext, messages: list, *, on_delta=None, on_reply_emitted=None,
-                          text_fallback=None) -> dict:
-    """understand / 附件环统一入口：非法 JSON 回灌纠错，耗尽抛 DecisionRepairExhausted。"""
+                          text_fallback=None, call_meta=None, on_think=None,
+                          node_name: str = "understand") -> dict:
+    """understand / 附件环 / 子 Agent 统一入口：非法 JSON 回灌纠错，耗尽抛 DecisionRepairExhausted。
+    on_think、call_meta 透传到每次 failover/repair（缺省 None，主路径不变）。
+    node_name 缺省 understand；子 Agent 传 subagent。"""
     pairs = ctx.candidates()
     max_repairs = ctx.num("max_decision_repairs")
 
@@ -1707,12 +1722,14 @@ def _invoke_decision_json(ctx: RunContext, messages: list, *, on_delta=None, on_
         _on_decision_repair(ctx, attempt, reason)
 
     return invoke_json_with_repair(
-        pairs, messages, ctx.recorder, "understand",
+        pairs, messages, ctx.recorder, node_name,
         max_repairs=max_repairs,
         on_repair=_hook,
         text_fallback=text_fallback,
         on_delta=on_delta,
         on_reply_emitted=on_reply_emitted,
+        on_think=on_think,
+        call_meta=call_meta,
     )
 
 

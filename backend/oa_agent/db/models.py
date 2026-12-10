@@ -349,6 +349,11 @@ class ModelCallLog(Base):
     status: Mapped[str] = mapped_column(sa.String(16))
     error_summary: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
+    ttft_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)  # 首 token 耗时（毫秒）；非流式为空
+    call_kind: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)  # 空=主对话；subagent=子 Agent
+    subagent_label: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    subagent_type: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
+    subagent_id: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
 
 

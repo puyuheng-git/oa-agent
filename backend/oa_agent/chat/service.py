@@ -426,8 +426,9 @@ def guard_message(rt: AppRuntime, session: ChatSession, message: str, client_msg
 def handle_message(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str,
                    session_key: str = "", on_delta: Callable[[str], None] | None = None,
                    on_progress: Callable[[dict], None] | None = None,
-                   attachment_ids: list[str] | None = None) -> dict:
-    """on_delta：流式回调，每次收到回复正文的新增片段；on_progress：RunProgress 快照"""
+                   attachment_ids: list[str] | None = None,
+                   on_subagent_delta: Callable[[dict], None] | None = None) -> dict:
+    """on_delta：回复正文增量；on_progress：RunProgress；on_subagent_delta：子 Agent 思考增量。"""
     ids = list(attachment_ids or [])
     if ids:
         from oa_agent.chat.attachment_files import bind_uploads
@@ -450,6 +451,7 @@ def handle_message(rt: AppRuntime, session: ChatSession, message: str, correlati
         on_delta=on_delta,
         on_progress=on_progress,
         attachment_ids=ids,
+        on_subagent_delta=on_subagent_delta,
     )
 
 
@@ -560,7 +562,7 @@ def enqueue_run(rt: AppRuntime, session: ChatSession, message: str, correlation_
 
 
 def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
-    """Worker：从上下文恢复会话并执行 graph；delta/progress 写入 run_stream。"""
+    """Worker：从上下文恢复会话并执行 graph；delta / progress / subagent_delta 写入 run_stream。"""
     from oa_agent.runtime.run_stream import publish
     engine = rt.engine
     stream = rt.run_stream
@@ -591,6 +593,9 @@ def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
     def on_progress(snap: dict) -> None:
         publish(stream, run_id, "progress", snap)
 
+    def on_subagent_delta(payload: dict) -> None:
+        publish(stream, run_id, "subagent_delta", payload)
+
     attach_progress(rt, rec, on_progress)
     try:
         if run.run_status == QUEUED:
@@ -602,6 +607,7 @@ def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
         rt, rec, session, release.config, tracked,
         lambda c: engine.invoke(c, message, session.thread_id, attachment_ids=attachment_ids),
         check=True, on_delta=on_delta, domain=domain, message=message,
+        on_subagent_delta=on_subagent_delta,
     )
 
 
@@ -631,7 +637,8 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
               run_id: str | None = None, parent_run_id: str | None = None, operator: str | None = None,
               on_delta: Callable[[str], None] | None = None,
               on_progress: Callable[[dict], None] | None = None,
-              attachment_ids: list[str] | None = None) -> dict:
+              attachment_ids: list[str] | None = None,
+              on_subagent_delta: Callable[[dict], None] | None = None) -> dict:
     if _queue_enabled(rt):
         info = enqueue_run(
             rt, session, message, correlation_id, session_key=session_key, run_id=run_id,
@@ -691,7 +698,7 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
             log.exception("保存运行上下文失败：%s", rec.run_id)
     return _drive(rt, rec, session, release.config, tracked,
                   lambda ctx: engine.invoke(ctx, message, session.thread_id, attachment_ids=attachment_ids), check=True, on_delta=on_delta,
-                  domain=domain, message=message)
+                  domain=domain, message=message, on_subagent_delta=on_subagent_delta)
 
 
 def _attachment_message_data(rt: AppRuntime, file_ids: list[str]) -> list[dict]:
@@ -917,7 +924,8 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
                    on_delta: Callable[[str], None] | None = None,
                    domain: DomainSpec | None = None,
                    *,
-                   message: str = "") -> travel_query.RunContext:
+                   message: str = "",
+                   on_subagent_delta: Callable[[dict], None] | None = None) -> travel_query.RunContext:
     runtime_routing = _runtime_routing_defaults(rt)
     # 对话路径禁止 skills=None：None 会让 RunContext.tools() 暴露全注册表。空列表表示没有可见 Skill。
     skills = visible_skills_for(rt, session.oa, office_token=session.office_token)
@@ -939,6 +947,7 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
     router_pairs = _router_model_pairs(rt, cfg, runtime_routing)
     return travel_query.RunContext(
         on_delta=on_delta,
+        on_subagent_delta=on_subagent_delta,
         recorder=rec,
         identity=_identity_for_run(session, rec),
         executor=ToolExecutor(
@@ -977,11 +986,15 @@ def _drive(rt: AppRuntime, rec: RunRecorder, session: ChatSession, config: dict,
            on_delta: Callable[[str], None] | None = None,
            domain: DomainSpec | None = None,
            *,
-           message: str = "") -> dict:
+           message: str = "",
+           on_subagent_delta: Callable[[dict], None] | None = None) -> dict:
     engine = rt.engine
     try:
         try:
-            ctx = _build_context(rt, rec, session, config, on_delta, domain=domain, message=message)
+            ctx = _build_context(
+                rt, rec, session, config, on_delta, domain=domain, message=message,
+                on_subagent_delta=on_subagent_delta,
+            )
             if check and (ctx.model is None or not chat_enabled(config)):
                 check_skills(rt)  # 能聊天时没有可用 Skill 也照常对话，只是不能查询
             state = call(ctx)

@@ -770,6 +770,7 @@ def _handle_message_with_token_retry(
     attachment_ids: list | None = None,
     on_delta=None,
     on_progress=None,
+    on_subagent_delta=None,
 ) -> dict:
     """先正常跑一轮；若 office 票被上游拒绝，强制 remint 后再试一次。"""
     key = chat_launch.session_key(auth.ticket)
@@ -777,6 +778,7 @@ def _handle_message_with_token_retry(
         rt, auth.session, message, correlation_id,
         session_key=key, attachment_ids=attachment_ids,
         on_delta=on_delta, on_progress=on_progress,
+        on_subagent_delta=on_subagent_delta,
     )
     if not _needs_office_remint(reply):
         return reply
@@ -785,6 +787,7 @@ def _handle_message_with_token_retry(
         rt, auth.session, message, f"{correlation_id}:retry",
         session_key=key, attachment_ids=attachment_ids,
         on_delta=on_delta, on_progress=on_progress,
+        on_subagent_delta=on_subagent_delta,
     )
 
 
@@ -803,7 +806,7 @@ SSE_HEARTBEAT = 15  # 秒：无输出时发注释行，防止代理/负载均衡
 
 
 def _sse_terminal(event: str) -> bool:
-    """SSE 流仅在 done/error 时结束；delta 与 progress 继续推送。"""
+    """SSE 流仅在 done/error 时结束；delta、progress、subagent_delta 继续推送。"""
     return event in ("done", "error")
 
 
@@ -857,6 +860,7 @@ def post_message_stream(body: MessageIn, request: Request, auth: ChatAuth = Depe
                 attachment_ids=body.attachment_ids,
                 on_delta=lambda piece: events.put(("delta", {"text": piece})),
                 on_progress=lambda snap: events.put(("progress", snap)),
+                on_subagent_delta=lambda payload: events.put(("subagent_delta", payload)),
             )
             events.put(("done", result))
         except AppError as exc:

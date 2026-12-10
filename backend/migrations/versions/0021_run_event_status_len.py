@@ -20,20 +20,21 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.alter_column(
-        "agent_run_event",
-        "status",
-        existing_type=sa.String(16),
-        type_=sa.String(24),
-        existing_nullable=True,
-    )
+    # SQLite 不支持 ALTER COLUMN TYPE；batch 在 MySQL 上仍是 MODIFY，在 SQLite 上重建表。
+    with op.batch_alter_table("agent_run_event") as batch_op:
+        batch_op.alter_column(
+            "status",
+            existing_type=sa.String(16),
+            type_=sa.String(24),
+            existing_nullable=True,
+        )
 
 
 def downgrade() -> None:
-    op.alter_column(
-        "agent_run_event",
-        "status",
-        existing_type=sa.String(24),
-        type_=sa.String(16),
-        existing_nullable=True,
-    )
+    with op.batch_alter_table("agent_run_event") as batch_op:
+        batch_op.alter_column(
+            "status",
+            existing_type=sa.String(24),
+            type_=sa.String(16),
+            existing_nullable=True,
+        )

@@ -291,6 +291,25 @@ class ReplyStream:
         return _decode_partial(body[m.end():])
 
 
+class ThinkOnlyStream:
+    """流式只推送 `<think>…</think>` 可见增量；忽略 JSON 正文与 reply/answer。"""
+
+    def __init__(self, on_think: Callable[[str], None]):
+        self._on_think = on_think
+        self._buf, self._emitted = "", 0
+
+    def feed(self, piece: str) -> None:
+        if not piece:
+            return
+        self._buf += piece
+        think_part, _ = _split_think_for_stream(self._buf)
+        if think_part is None:
+            return
+        if len(think_part) > self._emitted:
+            self._on_think(think_part[self._emitted:])
+            self._emitted = len(think_part)
+
+
 ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 
 
@@ -350,36 +369,77 @@ def _call(chat_model, messages: list, on_piece: Callable[[str], None] | None):
     return ("".join(parts) or assembler.text()), (dict(usage) if usage else None)
 
 
+# agent_model_call_log 列宽：call_kind / subagent_label / subagent_type / subagent_id
+_CALL_META_LIMITS = {
+    "call_kind": 16,
+    "subagent_label": 64,
+    "subagent_type": 32,
+    "subagent_id": 64,
+}
+
+
+def sanitize_call_meta(call_meta: dict | None) -> dict[str, str]:
+    """只保留四列并按库字段长度截断；None 与名单外的键不写入。"""
+    if not call_meta:
+        return {}
+    out: dict[str, str] = {}
+    for key, limit in _CALL_META_LIMITS.items():
+        value = call_meta.get(key)
+        if value is None:
+            continue
+        text = value if isinstance(value, str) else str(value)
+        out[key] = text[:limit]
+    return out
+
+
 def invoke_json(chat_model, cfg: ModelConfig, messages: list, rec: RunRecorder, node_name: str,
                 text_fallback: Callable[[str], dict | None] | None = None,
                 on_delta: Callable[[str], None] | None = None,
-                on_reply_emitted: Callable[[], None] | None = None) -> dict:
+                on_think: Callable[[str], None] | None = None,
+                on_reply_emitted: Callable[[], None] | None = None,
+                call_meta: dict | None = None) -> dict:
     """调用模型并解析 JSON 输出；记录 model_call 事件。
     text_fallback：输出不是 JSON 时把纯文本转成结果（返回 None 仍按无效输出处理）。
     on_delta：流式输出 `<think>` 思考段（若有）与 JSON 的 reply/answer；无标签英文推理不推送。
+    on_think：仅流式推送思考可见增量（不含 JSON 正文）；可与 on_delta 并存，且会参与 TTFT 计量。
     on_reply_emitted：当 reply/answer 正文已流式输出时回调（纯思考段不触发），供上层避免重复推送终态。
+    call_meta：只写入 call_kind / subagent_label / subagent_type / subagent_id，
+    并按列宽 16/64/32/64 截断；值为 None 或名单外的键跳过。
     纯文本兜底成功时，若尚未流式输出过，再整段推一次可见正文。"""
     # 故意 allow_text=False：模型先输出无标签英文推理再 JSON 时，不能整段当员工可见正文
-    stream = ReplyStream(on_delta, allow_text=False) if on_delta else None
+    think_stream = ThinkOnlyStream(on_think) if on_think else None
+    reply_stream = ReplyStream(on_delta, allow_text=False) if on_delta else None
+
+    def _on_piece(piece: str) -> None:
+        if think_stream is not None:
+            think_stream.feed(piece)
+        if reply_stream is not None:
+            reply_stream.feed(piece)
+
+    on_piece = _on_piece if (think_stream or reply_stream) else None
     call = _LoggedCall(cfg, messages, rec, node_name)
+    # 子 Agent 标记只落四列并截断；failover/repair 每次新建 log，故须每次透传
+    cleaned_meta = sanitize_call_meta(call_meta)
+    if cleaned_meta:
+        call.log.update(cleaned_meta)
     try:
-        text, usage = call.run(chat_model, stream.feed if stream else None)
+        text, usage = call.run(chat_model, on_piece)
     except ModelCallError as exc:
         # 调用中途失败：标记正文是否已流出，供 invoke_json_failover 决定能否换模型
-        exc.reply_emitted = bool(stream is not None and stream.reply_emitted)
+        exc.reply_emitted = bool(reply_stream is not None and reply_stream.reply_emitted)
         raise
     cleaned = _strip_think_blocks(text)
     parsed = _parse_json(cleaned)
     if parsed is None and text_fallback is not None:
         parsed = text_fallback(cleaned)
     parsed = _attach_thinking(parsed, text)
-    if on_delta and parsed and stream is not None and not stream.emitted:
+    if on_delta and parsed and reply_stream is not None and not reply_stream.emitted:
         visible = _visible_from_parsed(parsed)
         if visible:
             on_delta(visible)
             if _visible_answer_body(visible):
-                stream.reply_emitted = True
-    if stream is not None and stream.reply_emitted and on_reply_emitted is not None:
+                reply_stream.reply_emitted = True
+    if reply_stream is not None and reply_stream.reply_emitted and on_reply_emitted is not None:
         on_reply_emitted()
     return call.finish(text, usage, parsed)
 
@@ -398,7 +458,8 @@ def is_provider_error(exc: BaseException) -> bool:
 def invoke_json_failover(pairs: list[tuple[object, ModelConfig]], messages: list, rec: RunRecorder,
                          node_name: str, **kwargs) -> dict:
     """按候选顺序调用 invoke_json：提供方错误换下一个候选；非法 JSON、正文已流出或候选耗尽直接抛出。
-    顺延成功时在该次 model_log 上记 failover_from（首选模型 ID）与 attempt（第几次尝试）。"""
+    顺延成功时在该次 model_log 上记 failover_from（首选模型 ID）与 attempt（第几次尝试）。
+    on_think、call_meta 经 kwargs 原样透传（缺省即不传，invoke_json 侧默认 None）。"""
     if not pairs:
         raise ModelCallError("没有可用的模型候选")
     last_index = len(pairs) - 1
@@ -450,7 +511,8 @@ def invoke_json_with_repair(
     **kwargs,
 ) -> dict:
     """先走 failover；非法 JSON 等协议错误则把纠错消息追加进对话再试，最多 max_repairs 次。
-    提供方错误不走格式纠错。正文已流式输出则不再纠错（避免重复推送）。"""
+    提供方错误不走格式纠错。正文已流式输出则不再纠错（避免重复推送）。
+    on_think、call_meta 经 kwargs 透传到每一次 failover（缺省 None）。"""
     msgs = list(messages)
     repairs = 0
     while True:
@@ -505,6 +567,7 @@ class _LoggedCall:
                     "messages": self.prompt["messages"], "output_text": None, "parsed": None, "usage": None,
                     "status": "error", "error_summary": None, "duration_ms": None}
         self.started = 0.0
+        self.ttft_ms = None
 
     def _duration(self) -> int:
         return int((time.perf_counter() - self.started) * 1000)
@@ -513,14 +576,25 @@ class _LoggedCall:
         self.rec.model_call_count += 1
         self.rec.model_logs.append(self.log)
         self.started = time.perf_counter()
+        self.ttft_ms = None
+
+        def _mark_ttft(piece: str) -> None:
+            # 首个非空流式片段记为首 token 耗时；空片段不计入
+            if self.ttft_ms is None and piece:
+                self.ttft_ms = self._duration()
+            if on_piece is not None:
+                on_piece(piece)
+
+        wrapped = _mark_ttft if on_piece is not None else None
         try:
-            text, usage = _call(chat_model, self.messages, on_piece)
+            text, usage = _call(chat_model, self.messages, wrapped)
         except Exception as exc:  # noqa: BLE001 —— 任意提供方错误都降级处理
             summary = f"{type(exc).__name__}: {exc}"
-            self.log.update(error_summary=summary, duration_ms=self._duration())
+            self.log.update(error_summary=summary, duration_ms=self._duration(), ttft_ms=self.ttft_ms)
+            err_meta = {**self.meta, "ttft_ms": self.ttft_ms}
             self.rec.event("model_call", node_name=self.node_name, status="error", input_summary=self.prompt,
                            duration_ms=self._duration(), error_code="MODEL_CALL_FAILED", error_summary=summary,
-                           metadata=self.meta)
+                           metadata=err_meta)
             raise ModelCallError(str(exc)) from exc
         if usage:
             self.rec.usages.append({**self.meta, "usage": usage})
@@ -531,7 +605,8 @@ class _LoggedCall:
         ok = parsed is not None
         duration = self._duration()
         self.log.update(output_text=text, parsed=parsed, usage=usage, duration_ms=duration,
-                        status="ok" if ok else "error", error_summary=None if ok else invalid)
+                        status="ok" if ok else "error", error_summary=None if ok else invalid,
+                        ttft_ms=self.ttft_ms)
         self.rec.event("model_call", node_name=self.node_name, status="ok" if ok else "error",
                        duration_ms=duration, error_code=None if ok else "MODEL_OUTPUT_INVALID",
                        input_summary=self.prompt, output_summary=parsed if ok else text,

@@ -1,3 +1,5 @@
+import { formatDuration } from './runs'
+
 export interface ConversationMessage {
   message_id: string
   run_id: string
@@ -22,7 +24,22 @@ export interface ModelCall {
   status: string
   error_summary: string | null
   duration_ms: number | null
+  ttft_ms: number | null
+  call_kind?: string | null
+  subagent_label?: string | null
+  subagent_type?: string | null
+  subagent_id?: string | null
   created_at: string
+}
+
+/** 完整对话里模型调用折叠标题：子 Agent 带称呼，其余仍是「模型调用」。 */
+export function modelCallTitle(call: Pick<ModelCall, 'call_kind' | 'subagent_label' | 'subagent_type' | 'provider' | 'model'>): string {
+  const tail = `${call.provider} / ${call.model}`
+  if (call.call_kind === 'subagent') {
+    const who = call.subagent_label || call.subagent_type || '子任务'
+    return `子 Agent · ${who} · ${tail}`
+  }
+  return `模型调用 · ${tail}`
 }
 
 export interface ThreadDetail {
@@ -61,3 +78,34 @@ export function buildTimeline(detail: Pick<ThreadDetail, 'messages' | 'model_cal
 }
 
 export const ROLE_LABELS: Record<string, string> = { system: '系统提示词', human: '员工输入', ai: '模型', user: '员工' }
+
+export function outputTokens(usage: Record<string, unknown> | null | undefined): number | null {
+  if (!usage) return null
+  const raw = usage.completion_tokens ?? usage.output_tokens
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return n
+}
+
+export function calcOutputTps(
+  durationMs: number | null | undefined,
+  ttftMs: number | null | undefined,
+  usage: Record<string, unknown> | null | undefined,
+): number | null {
+  if (durationMs == null || ttftMs == null) return null
+  const tokens = outputTokens(usage)
+  if (tokens == null) return null
+  const genMs = durationMs - ttftMs
+  if (genMs <= 0) return null
+  return tokens / (genMs / 1000)
+}
+
+export function formatModelStat(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '—'
+  return formatDuration(ms)
+}
+
+export function formatTps(tps: number | null | undefined): string {
+  if (tps === null || tps === undefined || !Number.isFinite(tps)) return '—'
+  return `${tps.toFixed(1)} tok/s`
+}

@@ -5,8 +5,10 @@ import { ElMessage } from 'element-plus'
 import { errorMessage, http } from '@/shared/http'
 import { formatTime } from '@/shared/format'
 import { can } from '../auth'
-import { ROLE_LABELS, buildTimeline, type ThreadDetail } from '../conversations'
-import { NO_DATA, formatDuration, formatSummary, statusLabel, statusType } from '../runs'
+import {
+  ROLE_LABELS, buildTimeline, calcOutputTps, formatModelStat, formatTps, modelCallTitle, type ThreadDetail,
+} from '../conversations'
+import { NO_DATA, formatSummary, statusLabel, statusType } from '../runs'
 
 interface ThreadItem {
   thread_id: string
@@ -165,9 +167,19 @@ onMounted(load)
           <el-collapse>
             <el-collapse-item>
               <template #title>
-                <span>模型调用 · {{ item.call.provider }} / {{ item.call.model }}</span>
-                <el-tag size="small" :type="item.call.status === 'ok' ? 'success' : 'danger'" style="margin-left: 8px">{{ item.call.status }}</el-tag>
-                <span class="meta">{{ formatDuration(item.call.duration_ms) }}</span>
+                <div class="model-title">
+                  <span class="model-title-left">
+                    <span>{{ modelCallTitle(item.call) }}</span>
+                    <el-tag size="small" :type="item.call.status === 'ok' ? 'success' : 'danger'" style="margin-left: 8px">
+                      {{ item.call.status }}
+                    </el-tag>
+                  </span>
+                  <span class="model-title-stats meta">
+                    模型用时 {{ formatModelStat(item.call.duration_ms) }}
+                    · 首 token 平均 {{ formatModelStat(item.call.ttft_ms) }}
+                    · 输出速度 {{ formatTps(calcOutputTps(item.call.duration_ms, item.call.ttft_ms, item.call.usage)) }}
+                  </span>
+                </div>
               </template>
               <div v-for="(m, i) in item.call.messages" :key="i" class="model-part">
                 <div class="label">{{ ROLE_LABELS[m.role] ?? m.role }}</div>
@@ -248,5 +260,25 @@ pre {
 }
 .sub {
   margin-top: 6px;
+}
+.model-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-right: 4px;
+  box-sizing: border-box;
+}
+.model-title-left {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.model-title-stats {
+  margin-left: auto;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 </style>
