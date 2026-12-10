@@ -31,6 +31,20 @@ def _clean(value: Any) -> Any:
     return json.loads(redact_secrets(json.dumps(value, ensure_ascii=False, default=str)))
 
 
+def _clean_reply_data(reply_type: Any, data: Any) -> Any:
+    """对话回复 data 脱敏；确认卡 token 必须保留，否则历史回读无法点确认。"""
+    cleaned = _clean(data)
+    if str(reply_type or "") != "confirmation_pending":
+        return cleaned
+    if not isinstance(data, dict) or not isinstance(cleaned, dict):
+        return cleaned
+    # redact_secrets 会把 JSON 里的 "token": "…" 打成 ***；确认令牌不是 API 密钥，需原样落库
+    token = data.get("token")
+    if token is not None and str(token).strip() and str(token) != "***":
+        cleaned["token"] = token
+    return cleaned
+
+
 def record_user(
     session_factory: SessionFactory,
     rec: RunRecorder,
@@ -54,10 +68,12 @@ def record_reply(session_factory: SessionFactory, run_id: str, reply: dict) -> N
         return
     if run is None:
         return
+    reply_type = reply.get("type")
     _add(session_factory, ConversationMessage(
         message_id=new_message_id(), thread_id=run.thread_id, run_id=run_id, oa=run.oa, channel=run.channel,
-        role="assistant", content=redact_secrets(reply.get("content") or ""), reply_type=reply.get("type"),
-        data_json=_clean(reply.get("data")), error_code=reply.get("error_code"), created_at=utcnow()))
+        role="assistant", content=redact_secrets(reply.get("content") or ""), reply_type=reply_type,
+        data_json=_clean_reply_data(reply_type, reply.get("data")), error_code=reply.get("error_code"),
+        created_at=utcnow()))
 
 
 def _call_meta_columns(entry: dict) -> dict[str, str]:

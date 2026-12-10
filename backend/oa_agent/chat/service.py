@@ -383,6 +383,25 @@ def employee_session(rt: AppRuntime, run: Run) -> tuple[ChatSession | None, dict
     return session, ctx, ""
 
 
+def pin_session_thread(
+    session: ChatSession,
+    *,
+    run_thread_id: str | None = None,
+    ctx_thread_id: str | None = None,
+    rec_thread_id: str | None = None,
+) -> str:
+    """把会话钉到本 run 的线程，避免员工切到其它会话后 live session.thread_id 污染 Checkpoint/历史。
+
+    优先级：run 表 thread_id > 入队上下文 thread_id > recorder thread_id > 当前 session。
+    """
+    for candidate in (run_thread_id, ctx_thread_id, rec_thread_id, getattr(session, "thread_id", None)):
+        tid = str(candidate or "").strip()
+        if tid:
+            session.thread_id = tid
+            return tid
+    return str(getattr(session, "thread_id", "") or "")
+
+
 # ---- 对话入口 ----
 
 def effective_message_max_chars(rt: AppRuntime) -> int:
@@ -574,6 +593,12 @@ def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
     if session is None or ctx is None:
         publish(stream, run_id, "error", {"code": "SESSION_EXPIRED", "message": reason or "会话不可用"})
         raise AppError(401, "SESSION_EXPIRED", reason or "会话不可用")
+    # 关键：KV 里的 live session.thread_id 可能已切到其它会话；Checkpoint 必须用本 run 的线程
+    thread_id = pin_session_thread(
+        session,
+        run_thread_id=run.thread_id,
+        ctx_thread_id=str(ctx.get("thread_id") or ""),
+    )
     message = str(ctx.get("message") or "")
     attachment_ids = list(ctx.get("attachment_ids") or [])
     correlation_id = str(ctx.get("correlation_id") or run_id)
@@ -581,7 +606,7 @@ def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
     domains = multi_agent.domains_from_config(release.config)
     domain = multi_agent.pick_domain(message, domains)
     rec = RunRecorder(
-        run_id=run_id, thread_id=run.thread_id, oa=run.oa,
+        run_id=run_id, thread_id=thread_id, oa=run.oa,
         correlation_id=correlation_id, sink=engine.sink,
     )
     rec.started_at = run.started_at
@@ -605,7 +630,7 @@ def execute_run(rt: AppRuntime, run_id: str, _meta: dict | None = None) -> dict:
     tracked = True
     return _drive(
         rt, rec, session, release.config, tracked,
-        lambda c: engine.invoke(c, message, session.thread_id, attachment_ids=attachment_ids),
+        lambda c: engine.invoke(c, message, thread_id, attachment_ids=attachment_ids),
         check=True, on_delta=on_delta, domain=domain, message=message,
         on_subagent_delta=on_subagent_delta,
     )
@@ -696,8 +721,10 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
                          correlation_id=correlation_id, parent_run_id=parent_run_id, operator=operator)
         except Exception:  # noqa: BLE001 —"只影响之后能否恢"重试，不影响本次对话
             log.exception("保存运行上下文失败：%s", rec.run_id)
+    # 同步路径也钉死入队时的 thread，防止后台线程执行期间 session 被其它请求改写
+    thread_id = pin_session_thread(session, run_thread_id=rec.thread_id)
     return _drive(rt, rec, session, release.config, tracked,
-                  lambda ctx: engine.invoke(ctx, message, session.thread_id, attachment_ids=attachment_ids), check=True, on_delta=on_delta,
+                  lambda ctx: engine.invoke(ctx, message, thread_id, attachment_ids=attachment_ids), check=True, on_delta=on_delta,
                   domain=domain, message=message, on_subagent_delta=on_subagent_delta)
 
 
@@ -805,9 +832,11 @@ def _identity_from_session(session: ChatSession, connector_id: str | None = None
 
 def _identity_for_run(session: ChatSession, rec: RunRecorder) -> Identity:
     """跑图时写入当前 thread/run，供导出登记追溯；缺则保持 None。"""
+    # 优先 recorder（入队时钉死），避免 session 已被切到其它会话
+    thread_id = getattr(rec, "thread_id", None) or getattr(session, "thread_id", None) or None
     return replace(
         _identity_from_session(session),
-        thread_id=getattr(session, "thread_id", None) or None,
+        thread_id=thread_id,
         run_id=getattr(rec, "run_id", None) or None,
     )
 
@@ -945,6 +974,12 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
             cfg["chat_instructions"] = (extra + "\n" + domain.system_extra).strip() if extra else domain.system_extra
     model = _model(rt, cfg)
     router_pairs = _router_model_pairs(rt, cfg, runtime_routing)
+    # 构图/历史/导出一律跟 run 线程，不跟员工当前点开的会话
+    thread_id = pin_session_thread(
+        session,
+        run_thread_id=getattr(rec, "thread_id", None),
+        rec_thread_id=getattr(rec, "thread_id", None),
+    )
     return travel_query.RunContext(
         on_delta=on_delta,
         on_subagent_delta=on_subagent_delta,
@@ -970,12 +1005,12 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
         forced_skill_content=forced_skill,
         long_term_memory=_load_long_term_memory(rt, session.oa),
         tenant_id=rt.tenant_id,
-        thread_id=session.thread_id,
+        thread_id=thread_id,
         data_dir=rt.settings.data_dir,
         session_factory=rt.session,
         domain=domain_name,
         runtime_routing=runtime_routing,
-        recent_tool_names=_recent_tool_names(rt, session.thread_id),
+        recent_tool_names=_recent_tool_names(rt, thread_id),
         rule_tool_map=dict(FALLBACK_RULE_TOOLS),
         subagents=SubAgentRegistry(str(getattr(rec, "run_id", "") or "run")),
     )
@@ -1153,6 +1188,8 @@ def confirm_write(
         interrupt_value.get("confirm_kind") == "agent_plan"
         or (isinstance(payload, dict) and payload.get("kind") == "agent_plan")
     )
+    # 确认恢复必须回到原 run 线程，不能用员工当前点开的会话
+    pin_session_thread(session, run_thread_id=run.thread_id)
     if decision == "reject":
         try:
             with rt.session() as db, db.begin():
@@ -1463,6 +1500,7 @@ def resume_run(rt: AppRuntime, run: Run, session: ChatSession, operator: str, co
     attach_progress(rt, rec)
     rec.event("operator_resume", status=RUNNING, operator_id=operator, metadata=decision)
     release = release_for_run(rt, run)
+    pin_session_thread(session, run_thread_id=run.thread_id, rec_thread_id=rec.thread_id)
     return _drive(rt, rec, session, release.config, True,
                   lambda ctx: engine.resume(ctx, run.thread_id, decision),
                   message="")

@@ -258,7 +258,8 @@ class ConversationMessage(Base):
     channel: Mapped[str] = mapped_column(sa.String(16), default="")
     role: Mapped[str] = mapped_column(sa.String(16))  # user / assistant
     content: Mapped[str] = mapped_column(LongText)
-    reply_type: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)
+    # confirmation_pending 等类型超过 16；过短会导致 MySQL 截断，历史回读丢确认卡
+    reply_type: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
     data_json: Mapped[Any] = mapped_column(sa.JSON, nullable=True)
     error_code: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)

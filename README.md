@@ -264,7 +264,7 @@ npm run dev
 
 | 键 | 默认 | 含义 |
 |----|------|------|
-| `agent_mode` | `auto` | `auto` 多步/写先计划；`plan_first` 总是先确认；`execute` 跳过计划闸 |
+| `agent_mode` | `auto` | `auto`/`plan_first`：非豁免写操作先计划确认；导出/`sheet_query` 豁免；`execute` 跳过计划闸 |
 | `skill_gate_threshold` | `35` | Skill 硬门禁匹配阈值（0～100） |
 | `todo_strict` | `false` | 未完成 Todo 禁止成功收尾 |
 | `verify_before_respond` | `true` | 最终回复前证据校验 |

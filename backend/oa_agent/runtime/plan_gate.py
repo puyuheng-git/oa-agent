@@ -8,6 +8,18 @@ from oa_agent.runtime.react.tool_contract import contract_for_spec
 
 AGENT_MODES = frozenset({"auto", "plan_first", "execute"})
 
+# 可逆 / 下载类：不进「确认执行计划」（格式不明时走对话追问）
+PLAN_GATE_EXEMPT_TOOL_NAMES = frozenset({
+    "builtin.export",
+    "builtin.export_bundle",
+    "builtin.sheet_query",
+})
+PLAN_GATE_EXEMPT_BUILTIN_IDS = frozenset({
+    "sys.export",
+    "sys.export_bundle",
+    "sys.sheet_query",
+})
+
 
 def normalize_agent_mode(raw: Any) -> str:
     mode = str(raw or "auto").strip().lower()
@@ -19,6 +31,22 @@ def step_is_side_effect(step: dict, tools: dict) -> bool:
     pair = tools.get(name) if tools else None
     spec = pair[0] if isinstance(pair, tuple) else pair
     return contract_for_spec(spec).is_side_effect
+
+
+def step_triggers_plan_confirm(step: dict, tools: dict) -> bool:
+    """非豁免的副作用步骤才会触发计划闸。"""
+    name = str((step or {}).get("tool") or "").strip()
+    if not name:
+        return False
+    if name in PLAN_GATE_EXEMPT_TOOL_NAMES:
+        return False
+    pair = tools.get(name) if tools else None
+    spec = pair[0] if isinstance(pair, tuple) else pair
+    if spec is not None:
+        builtin_id = str(getattr(spec, "builtin_id", "") or "")
+        if builtin_id in PLAN_GATE_EXEMPT_BUILTIN_IDS:
+            return False
+    return step_is_side_effect(step, tools)
 
 
 def needs_plan_confirm(
@@ -36,12 +64,12 @@ def needs_plan_confirm(
     steps = [s for s in (steps or []) if isinstance(s, dict) and (s.get("tool") or "").strip()]
     if not steps:
         return False
-    if mode == "plan_first":
-        return True
-    # auto：多步或任一步有副作用
-    if len(steps) >= 2:
-        return True
-    return step_is_side_effect(steps[0], tools or {})
+    tools = tools or {}
+    # 仅当存在「非豁免副作用」时才弹计划确认（导出 / sheet_query 等直接执行）
+    if not any(step_triggers_plan_confirm(s, tools) for s in steps):
+        return False
+    # auto / plan_first：有真实写副作用则确认
+    return mode in ("auto", "plan_first")
 
 
 def build_plan_payload(

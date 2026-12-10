@@ -21,7 +21,7 @@ from oa_agent.db.types import utcnow
 from oa_agent.ids import new_task_id
 from oa_agent.runtime.intervention import PENDING, RESOLVED, USER_CONFIRM
 
-DEFAULT_TTL_SECONDS = 300
+DEFAULT_TTL_SECONDS = 1800  # 30 分钟；过期后前端置灰，员工需重新发起
 
 
 class ConfirmationError(Exception):
