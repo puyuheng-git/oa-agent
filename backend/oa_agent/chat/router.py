@@ -302,13 +302,27 @@ def _attachments_from_data(data) -> list[dict] | None:
     return out or None
 
 
+def _normalize_reply_type(reply_type, data) -> str | None:
+    """兼容 MySQL 曾把 confirmation_pending 截成 16 字的历史行。"""
+    raw = str(reply_type or "").strip()
+    if raw == "confirmation_pending":
+        return raw
+    if raw.startswith("confirmation_"):
+        return "confirmation_pending"
+    if isinstance(data, dict) and data.get("task_id") and (
+        data.get("confirm_kind") in ("agent_plan", "skill_pack", "write") or data.get("token")
+    ):
+        return "confirmation_pending"
+    return reply_type
+
+
 def _message_item(m: ConversationMessage) -> dict:
     attachments = _attachments_from_data(m.data_json)
     return {
         "message_id": m.message_id,
         "role": m.role,
         "content": m.content,
-        "reply_type": m.reply_type,
+        "reply_type": _normalize_reply_type(m.reply_type, m.data_json),
         "data": m.data_json,
         "attachments": attachments,
         "error_code": m.error_code,
