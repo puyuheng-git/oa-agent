@@ -167,6 +167,8 @@ class BuiltinRuntime:
         "sys.http", "sys.web_search", "sys.fs_read", "sys.fs_write", "sys.cron",
         "sys.skill_exec", "sys.script",
     })
+    BATCH_PAGE_MSG = "batch 不支持 page 类型，请使用 subagent_spawn 或材料编排"
+    BATCH_FORBIDDEN_TYPES = frozenset({"page"})
 
     def __init__(self, *, tenant_id: str = "dscpa", session_factory: Callable[[], Any] | None = None,
                  data_dir: Path | str | None = None, kv: Any | None = None, vault: Any | None = None,
@@ -196,6 +198,8 @@ class BuiltinRuntime:
             "sys.subagent_spawn": self._subagent_spawn,
             "sys.subagent_message": self._subagent_message,
             "sys.subagent_destroy": self._subagent_destroy,
+            "sys.subagent_spawn_batch": self._subagent_spawn_batch,
+            "sys.subagent_await": self._subagent_await,
         }
 
     def call(self, spec: ToolSpec, args: dict, *, identity: Identity) -> dict:
@@ -667,6 +671,360 @@ class BuiltinRuntime:
             return destroy_subagent(ctx, subagent_id=sid)
         except KeyError as exc:
             raise _invalid(str(exc)) from exc
+
+    @staticmethod
+    def _scheduler_enabled(ctx: Any) -> bool:
+        cfg = getattr(ctx, "config", None) or {}
+        return cfg.get("scheduler_enabled") is True
+
+    def _run_fanout_task(self, ctx: Any, task: Any) -> dict:
+        """单路子 Agent 任务：供 FanoutScheduler 与串行降级共用。"""
+        from oa_agent.runtime.subagents.api import spawn_and_run
+
+        ev = getattr(task, "cancel_event", None)
+        if ev is not None and ev.is_set():
+            return {"task_key": task.task_key, "status": "cancelled"}
+        cancel = getattr(ctx, "should_cancel", None)
+        if callable(cancel) and cancel():
+            return {"task_key": task.task_key, "status": "cancelled"}
+        try:
+            out = spawn_and_run(
+                ctx,
+                type_name=task.type,
+                goal=task.goal,
+                input_material=task.input,
+                label=task.label,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return {
+                "task_key": task.task_key,
+                "status": "failed",
+                "error": str(exc),
+            }
+        merged = dict(out)
+        merged["task_key"] = task.task_key
+        merged.setdefault("status", str(out.get("status") or "done"))
+        return merged
+
+    @staticmethod
+    def _emit_scheduler_progress(
+        ctx: Any,
+        *,
+        batch_id: str,
+        status: str,
+        task_key: str | None = None,
+    ) -> None:
+        rec = getattr(ctx, "recorder", None)
+        if rec is None:
+            return
+        meta: dict[str, str] = {
+            "kind": "scheduler",
+            "batch_id": batch_id,
+            "status": status,
+        }
+        if task_key:
+            meta["task_key"] = task_key
+        try:
+            rec.event(
+                "scheduler_progress",
+                node_name="subagent",
+                status=status,
+                metadata=meta,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _emit_scheduler_degraded(ctx: Any, *, batch_id: str, reason: str) -> None:
+        rec = getattr(ctx, "recorder", None)
+        if rec is None:
+            return
+        try:
+            rec.event(
+                "scheduler_degraded",
+                node_name="subagent",
+                status="degraded",
+                metadata={
+                    "kind": "scheduler",
+                    "batch_id": batch_id,
+                    "status": "degraded",
+                    "reason": reason[:500],
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_batch_scheduler_progress(
+        self,
+        ctx: Any,
+        batch_id: str,
+        raw_results: list[dict] | None,
+        *,
+        phase: str,
+    ) -> None:
+        """批次调度可观测：提交/完成阶段 + 各 task 终态。"""
+        self._emit_scheduler_progress(ctx, batch_id=batch_id, status=phase)
+        if not raw_results:
+            return
+        for row in raw_results:
+            key = str(row.get("task_key") or "").strip()
+            if not key:
+                continue
+            st = str(row.get("status") or "unknown")
+            self._emit_scheduler_progress(
+                ctx, batch_id=batch_id, status=st, task_key=key,
+            )
+
+    def _run_batch_serial(self, ctx: Any, specs: list) -> tuple[str, list[dict]]:
+        """并行调度不可用时按 depends_on 顺序串行 spawn_and_run。"""
+        import uuid
+
+        batch_id = f"batch_{uuid.uuid4().hex[:12]}"
+        completed: set[str] = set()
+        failed: set[str] = set()
+        results: dict[str, dict] = {}
+        order = [s.task_key for s in specs]
+        changed = True
+        while changed:
+            changed = False
+            for spec in specs:
+                key = spec.task_key
+                if key in results:
+                    continue
+                deps = spec.depends_on or []
+                if not all(d in completed for d in deps):
+                    if any(d in failed for d in deps):
+                        row = {"task_key": key, "status": "skipped", "error": "dependency_failed"}
+                        results[key] = row
+                        failed.add(key)
+                        changed = True
+                    continue
+                row = self._run_fanout_task(ctx, spec)
+                results[key] = row
+                status = str(row.get("status") or "failed")
+                if status in ("timeout", "failed", "cancelled", "need_parent"):
+                    failed.add(key)
+                else:
+                    completed.add(key)
+                changed = True
+        raw_list = [results[k] for k in order if k in results]
+        return batch_id, raw_list
+
+    def _ensure_fanout_scheduler(self, ctx: Any):
+        from oa_agent.runtime.subagents.registry import MAX_PARALLEL
+        from oa_agent.runtime.subagents.scheduler import (
+            FanoutScheduler,
+            get_global_slot,
+            global_slot_limit_from_config,
+        )
+
+        existing = getattr(ctx, "fanout_scheduler", None)
+        if existing is not None:
+            return existing
+        cfg = getattr(ctx, "config", None) or {}
+        max_parallel = cfg.get("task_max_parallel")
+        if not isinstance(max_parallel, int) or isinstance(max_parallel, bool):
+            max_parallel = MAX_PARALLEL
+        default_timeout_ms = cfg.get("subagent_task_timeout_ms")
+        if not isinstance(default_timeout_ms, int) or isinstance(default_timeout_ms, bool):
+            default_timeout_ms = 120_000
+
+        runtime = self
+
+        def run_task(task: Any) -> dict:
+            return runtime._run_fanout_task(ctx, task)
+
+        slot_lim = global_slot_limit_from_config(cfg)
+        sched = FanoutScheduler(
+            max_parallel=max_parallel,
+            default_timeout_ms=default_timeout_ms,
+            run_task=run_task,
+            global_slot=get_global_slot(slot_lim),
+        )
+        ctx.fanout_scheduler = sched
+        return sched
+
+    def _parse_batch_task_specs(self, raw_tasks: list) -> list:
+        from oa_agent.runtime.subagents.scheduler import TaskSpec
+        from oa_agent.runtime.subagents.types import ALLOWED_TYPES
+
+        specs: list[TaskSpec] = []
+        used_keys: set[str] = set()
+        for idx, item in enumerate(raw_tasks):
+            if not isinstance(item, dict):
+                raise _invalid(f"tasks[{idx}] 必须是对象")
+            type_name = str(item.get("type") or "general").strip().lower()
+            if type_name in self.BATCH_FORBIDDEN_TYPES:
+                raise _invalid(self.BATCH_PAGE_MSG)
+            if type_name not in ALLOWED_TYPES:
+                raise _invalid(f"不支持的子 Agent 类型：{type_name}")
+            goal = str(item.get("goal") or "").strip()
+            if not goal:
+                raise _invalid(f"tasks[{idx}] 缺少 goal")
+            task_key = str(item.get("task_key") or "").strip()
+            if not task_key:
+                task_key = f"t{idx + 1}"
+            if task_key in used_keys:
+                raise _invalid(f"重复 task_key：{task_key}")
+            used_keys.add(task_key)
+            depends_raw = item.get("depends_on")
+            depends_on: list[str] = []
+            if depends_raw is not None:
+                if not isinstance(depends_raw, list):
+                    raise _invalid(f"tasks[{idx}].depends_on 必须是数组")
+                depends_on = [str(d).strip() for d in depends_raw if str(d).strip()]
+            timeout_ms = item.get("timeout_ms")
+            parsed_timeout: int | None = None
+            if timeout_ms is not None:
+                try:
+                    parsed_timeout = int(timeout_ms)
+                except (TypeError, ValueError) as exc:
+                    raise _invalid(f"tasks[{idx}].timeout_ms 无效") from exc
+            specs.append(
+                TaskSpec(
+                    task_key=task_key,
+                    type=type_name,
+                    goal=goal,
+                    input=str(item.get("input") or ""),
+                    label=str(item.get("label") or "").strip(),
+                    depends_on=depends_on,
+                    timeout_ms=parsed_timeout,
+                )
+            )
+        if not specs:
+            raise _invalid("tasks 不能为空")
+        return specs
+
+    @staticmethod
+    def _format_batch_text(batch_id: str, task_rows: list[dict], *, degraded: bool = False) -> str:
+        head_line = f"【子 Agent 批次】batch_id={batch_id}，共 {len(task_rows)} 项"
+        if degraded:
+            head_line = f"{head_line}（调度已降级串行）"
+        lines = [head_line]
+        for row in task_rows:
+            key = str(row.get("task_key") or "?")
+            status = str(row.get("status") or "unknown")
+            head = f"- {key} status={status}"
+            verdict = str(row.get("verdict") or "").strip()
+            if verdict:
+                head = f"{head} verdict={verdict}"
+            body = str(
+                row.get("result") or row.get("digest") or row.get("error") or ""
+            ).strip()
+            if len(body) > 600:
+                body = body[:600] + "…"
+            lines.append(f"{head}\n  {body}" if body else head)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _truthy_wait(value: object) -> bool:
+        if value is True:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes")
+        return False
+
+    def _subagent_spawn_batch(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.runtime.subagents.batch_observation import build_batch_observation
+
+        ctx = self._require_run_context(identity)
+        if not self._scheduler_enabled(ctx):
+            raise _invalid("调度器未启用")
+        raw_tasks = args.get("tasks")
+        if not isinstance(raw_tasks, list):
+            raise _invalid("缺少参数 tasks（数组）")
+        specs = self._parse_batch_task_specs(raw_tasks)
+        planned = [
+            {"task_key": s.task_key, "type": s.type, "goal": s.goal, "label": s.label or s.type}
+            for s in specs
+        ]
+        cancel = getattr(ctx, "should_cancel", None)
+        should_cancel = cancel if callable(cancel) else None
+        wait_now = self._truthy_wait(args.get("wait"))
+        degraded = False
+        batch_id = ""
+        raw_results: list[dict] | None = None
+        if wait_now:
+            try:
+                sched = self._ensure_fanout_scheduler(ctx)
+                batch_id = sched.submit(specs)
+                self._emit_scheduler_progress(ctx, batch_id=batch_id, status="submitted")
+                raw_results = sched.await_batch(batch_id, should_cancel=should_cancel)
+                self._record_batch_scheduler_progress(
+                    ctx, batch_id, raw_results, phase="batch_done",
+                )
+            except ValueError as exc:
+                raise _invalid(str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001
+                degraded = True
+                log.warning("fanout batch wait failed (%s), serial degrade", type(exc).__name__)
+                batch_id, raw_results = self._run_batch_serial(ctx, specs)
+                self._emit_scheduler_degraded(ctx, batch_id=batch_id, reason=str(exc))
+                self._record_batch_scheduler_progress(
+                    ctx, batch_id, raw_results, phase="batch_done",
+                )
+            obs = build_batch_observation(batch_id, raw_results or [], degraded=degraded)
+            obs["text"] = self._format_batch_text(
+                batch_id, obs["tasks"], degraded=degraded,
+            )
+            return obs
+        try:
+            sched = self._ensure_fanout_scheduler(ctx)
+            batch_id = sched.submit(specs)
+            self._emit_scheduler_progress(ctx, batch_id=batch_id, status="submitted")
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            degraded = True
+            log.warning("fanout submit failed (%s), serial degrade", type(exc).__name__)
+            batch_id, raw_results = self._run_batch_serial(ctx, specs)
+            self._emit_scheduler_degraded(ctx, batch_id=batch_id, reason=str(exc))
+            self._record_batch_scheduler_progress(
+                ctx, batch_id, raw_results, phase="batch_done",
+            )
+            obs = build_batch_observation(batch_id, raw_results or [], degraded=degraded)
+            obs["text"] = self._format_batch_text(
+                batch_id, obs["tasks"], degraded=degraded,
+            )
+            return obs
+        out: dict[str, Any] = {"batch_id": batch_id, "tasks": planned}
+        out["text"] = (
+            f"已提交子 Agent 批次 {batch_id}（{len(specs)} 个任务）。"
+            "可调用 subagent_await 等待结果。"
+        )
+        return out
+
+    def _subagent_await(self, spec: ToolSpec, args: dict, identity: Identity) -> dict:
+        from oa_agent.runtime.subagents.batch_observation import build_batch_observation
+
+        ctx = self._require_run_context(identity)
+        if not self._scheduler_enabled(ctx):
+            raise _invalid("调度器未启用")
+        batch_id = str(args.get("batch_id") or "").strip()
+        if not batch_id:
+            raise _invalid("缺少参数 batch_id")
+        sched = getattr(ctx, "fanout_scheduler", None)
+        if sched is None:
+            raise _invalid(f"当前 run 未找到批次调度器，无法 await：{batch_id}")
+        cancel = getattr(ctx, "should_cancel", None)
+        should_cancel = cancel if callable(cancel) else None
+        try:
+            self._emit_scheduler_progress(ctx, batch_id=batch_id, status="awaiting")
+            raw_results = sched.await_batch(batch_id, should_cancel=should_cancel)
+            self._record_batch_scheduler_progress(
+                ctx, batch_id, raw_results, phase="batch_done",
+            )
+        except KeyError as exc:
+            raise _invalid(str(exc)) from exc
+        filter_keys = args.get("task_keys")
+        if filter_keys is None:
+            filter_keys = args.get("task_ids")
+        if isinstance(filter_keys, list) and filter_keys:
+            want = {str(k).strip() for k in filter_keys if str(k).strip()}
+            raw_results = [r for r in raw_results if str(r.get("task_key") or "") in want]
+        obs = build_batch_observation(batch_id, raw_results, degraded=False)
+        obs["text"] = self._format_batch_text(batch_id, obs["tasks"], degraded=False)
+        return obs
 
     def _skill_pack_propose(self, *, action: str, args: dict, identity: Identity) -> dict:
         """校验草稿并签发确认卡；确认前不写入个人 Skill 库。"""

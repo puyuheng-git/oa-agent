@@ -14,12 +14,16 @@ from oa_agent.runtime.subagents.types import (
 # 子 Agent 不得再开子 Agent
 SUBAGENT_BUILTIN_IDS = frozenset({
     "sys.subagent_spawn",
+    "sys.subagent_spawn_batch",
+    "sys.subagent_await",
     "sys.subagent_message",
     "sys.subagent_destroy",
 })
 
 SUBAGENT_TOOL_NAMES = frozenset({
     "builtin.subagent_spawn",
+    "builtin.subagent_spawn_batch",
+    "builtin.subagent_await",
     "builtin.subagent_message",
     "builtin.subagent_destroy",
 })

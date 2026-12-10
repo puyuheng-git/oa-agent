@@ -5,6 +5,7 @@
 - 可用输入 = max_input_tokens - max(max_tokens, MIN_OUTPUT_RESERVE)
 - 估算：chars ≈ tokens × CHARS_PER_TOKEN（默认 2），不引入 tiktoken
 - 压缩顺序：丢最旧历史 → 缩短历史/记忆 → 尽量保留 system → 最后截本条 human
+- 多模态 human（list[block]）不得 str() 整段，否则图片会退化成 base64 文本
 """
 
 from __future__ import annotations
@@ -17,6 +18,11 @@ CHARS_PER_TOKEN = 2
 MIN_OUTPUT_RESERVE = 256
 USER_TRUNCATED_SUFFIX = "\n\n…（上下文过长，本条输入已截断）"
 COMPRESSED_NOTE = "（上下文已按模型窗口压缩）"
+# 粗估：每张图按固定 token 计入预算（不解析 base64）
+IMAGE_BLOCK_TOKEN_ESTIMATE = 1024
+
+MessageContent = str | list[Any]
+MessageTuple = tuple[str, MessageContent]
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -64,8 +70,47 @@ def entry_max_chars(params: dict[str, Any] | None = None) -> int:
     return min(FALLBACK_MAX_MESSAGE_CHARS, max(1, budget_chars))
 
 
-def messages_tokens(messages: list[tuple[str, str]]) -> int:
-    return sum(estimate_tokens(content) for _, content in messages)
+def content_text(content: MessageContent | None) -> str:
+    """从字符串或多模态 block 列表提取可压缩的纯文本。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+            continue
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" or (block.get("type") is None and "text" in block):
+            parts.append(str(block.get("text") or ""))
+    return "\n".join(parts)
+
+
+def content_image_count(content: MessageContent | None) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        1
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "image_url"
+    )
+
+
+def estimate_content_tokens(content: MessageContent | None) -> int:
+    """估算一条消息内容的 token（多模态保留图块固定开销）。"""
+    text_tokens = estimate_tokens(content_text(content))
+    images = content_image_count(content)
+    if images:
+        return text_tokens + images * IMAGE_BLOCK_TOKEN_ESTIMATE
+    return text_tokens
+
+
+def messages_tokens(messages: list[MessageTuple]) -> int:
+    return sum(estimate_content_tokens(content) for _, content in messages)
 
 
 def _shrink_text(text: str, max_chars: int) -> str:
@@ -78,6 +123,35 @@ def _shrink_text(text: str, max_chars: int) -> str:
     return text[: max_chars - 1] + "…"
 
 
+def _shrink_content(content: MessageContent, max_chars: int) -> MessageContent:
+    """缩短内容：字符串直接截断；多模态只压 text block，保留 image_url。"""
+    if isinstance(content, list):
+        text_budget = max_chars
+        out: list[Any] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image_url":
+                out.append(block)
+                continue
+            if isinstance(block, str):
+                piece = _shrink_text(block, text_budget)
+                text_budget = max(0, text_budget - len(piece))
+                if piece:
+                    out.append({"type": "text", "text": piece})
+                continue
+            if isinstance(block, dict) and (
+                block.get("type") == "text" or (block.get("type") is None and "text" in block)
+            ):
+                raw = str(block.get("text") or "")
+                piece = _shrink_text(raw, text_budget)
+                text_budget = max(0, text_budget - len(piece))
+                if piece or block.get("type") == "text":
+                    out.append({**block, "type": "text", "text": piece})
+                continue
+            out.append(block)
+        return out
+    return _shrink_text(str(content or ""), max_chars)
+
+
 def _history_role_char_limit(role: str, history_message_chars: int, ai_history_chars: int) -> int:
     """历史消息按角色选用字数上限：助手可用更大明细预算。"""
     if role in ("ai", "assistant"):
@@ -86,7 +160,7 @@ def _history_role_char_limit(role: str, history_message_chars: int, ai_history_c
 
 
 def _tokens_after_role_history_limits(
-    messages: list[tuple[str, str]],
+    messages: list[MessageTuple],
     *,
     history_message_chars: int,
     ai_history_chars: int,
@@ -98,25 +172,32 @@ def _tokens_after_role_history_limits(
         is_tail_human = idx == n - 1 and role == "human"
         is_head_system = idx == 0 and role == "system"
         if is_tail_human or is_head_system:
-            total += estimate_tokens(content)
+            total += estimate_content_tokens(content)
             continue
         limit = _history_role_char_limit(role, history_message_chars, ai_history_chars)
-        total += estimate_tokens(_shrink_text(content, limit))
+        total += estimate_content_tokens(_shrink_content(content, limit))
     return total
 
 
+def _normalize_message(role: str, content: MessageContent | None) -> MessageTuple:
+    """规范化单条消息：多模态 list 原样保留，其余转 str。"""
+    if isinstance(content, list):
+        return role, content
+    return role, str(content or "")
+
+
 def fit_messages(
-    messages: list[tuple[str, str]],
+    messages: list[tuple[str, Any]],
     *,
     budget_tokens: int,
     history_message_chars: int = 600,
     compress_truncate_chars: int = 80,
     assistant_message_chars: int | None = None,
-) -> tuple[list[tuple[str, str]], bool, bool]:
+) -> tuple[list[MessageTuple], bool, bool]:
     """将 messages 压入预算。
 
     messages 约定：若干 (role, content)，通常以 system 开头、以当前 human 结尾；
-    中间为历史 human/ai。
+    中间为历史 human/ai。content 可为 str，或 OpenAI 风格多模态 block 列表。
 
     assistant_message_chars：助手历史明细上限（可选）；未传则与 history_message_chars 相同。
 
@@ -124,7 +205,8 @@ def fit_messages(
     """
     if budget_tokens <= 0:
         budget_tokens = 1
-    out = [(role, str(content or "")) for role, content in messages]
+    # 关键：不得对 list content 做 str()，否则 image_url 会退化成 base64 文本
+    out: list[MessageTuple] = [_normalize_message(role, content) for role, content in messages]
     compressed = False
     user_truncated = False
     # 助手侧可用更大明细预算；未配置时与员工历史上限一致
@@ -171,7 +253,7 @@ def fit_messages(
     for fallback_limit in (None, compress_truncate_chars):
         if total() <= budget_tokens:
             break
-        new_out: list[tuple[str, str]] = []
+        new_out: list[MessageTuple] = []
         for idx, (role, content) in enumerate(out):
             is_tail_human = idx == len(out) - 1 and role == "human"
             is_head_system = idx == 0 and role == "system"
@@ -183,7 +265,7 @@ def fit_messages(
                     limit = fallback_limit
                 else:
                     limit = _history_role_char_limit(role, history_message_chars, ai_history_chars)
-                shrunk = _shrink_text(content, limit)
+                shrunk = _shrink_content(content, limit)
                 if shrunk != content:
                     compressed = True
                 new_out.append((role, shrunk))
@@ -199,14 +281,14 @@ def fit_messages(
         other = messages_tokens(out[1:])
         remain = max(64, budget_tokens - other)
         max_sys_chars = tokens_to_chars(remain)
-        if len(sys_text) > max_sys_chars:
-            out[0] = (role, _shrink_text(sys_text, max_sys_chars))
+        if len(content_text(sys_text)) > max_sys_chars:
+            out[0] = (role, _shrink_content(sys_text, max_sys_chars))
             compressed = True
 
     if total() <= budget_tokens:
         return out, compressed, user_truncated
 
-    # 4) 最后截断本条用户输入
+    # 4) 最后截断本条用户输入（多模态只压文字，保留配图）
     if out and out[-1][0] == "human" and total() > budget_tokens:
         role, user_text = out[-1]
         other = messages_tokens(out[:-1])
@@ -214,8 +296,27 @@ def fit_messages(
         max_user_chars = tokens_to_chars(remain)
         suffix = USER_TRUNCATED_SUFFIX
         body_budget = max(0, max_user_chars - len(suffix))
-        new_user = _shrink_text(user_text, body_budget) + suffix
-        out[-1] = (role, new_user)
+        if isinstance(user_text, list):
+            shrunk = _shrink_content(user_text, body_budget)
+            # 在首个 text block 末尾追加截断提示
+            tagged = False
+            new_blocks: list[Any] = []
+            for block in shrunk if isinstance(shrunk, list) else []:
+                if (
+                    not tagged
+                    and isinstance(block, dict)
+                    and block.get("type") == "text"
+                ):
+                    new_blocks.append({**block, "text": str(block.get("text") or "") + suffix})
+                    tagged = True
+                else:
+                    new_blocks.append(block)
+            if not tagged:
+                new_blocks.insert(0, {"type": "text", "text": suffix.strip()})
+            out[-1] = (role, new_blocks)
+        else:
+            new_user = _shrink_text(str(user_text or ""), body_budget) + suffix
+            out[-1] = (role, new_user)
         compressed = True
         user_truncated = True
 

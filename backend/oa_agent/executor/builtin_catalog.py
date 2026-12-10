@@ -169,6 +169,23 @@ BUILTIN_CATALOG: list[BuiltinDef] = [
         how="清空子 Agent transcript；后续 message 将失败。run 结束也会统一回收。",
         constraints=("仅当前 run 内实例",),
     ),
+    BuiltinDef(
+        "sys.subagent_spawn_batch", "批量提交只读子 Agent 任务", "medium", True,
+        how="主 Agent 在 scheduler_enabled 时提交多路 explore/general/sheet/verify 任务；"
+        "FanoutScheduler 按依赖与并行度调度，每路独立 spawn_and_run（不嵌套）。",
+        constraints=(
+            "须开启 scheduler_enabled",
+            "并行受 task_max_parallel 限制",
+            "禁止嵌套",
+            "batch 不含 page（page 请用 subagent_spawn 或材料编排）",
+            "子任务仅只读工具",
+        ),
+    ),
+    BuiltinDef(
+        "sys.subagent_await", "等待批量子 Agent 任务完成", "medium", True,
+        how="按 batch_id 等待 FanoutScheduler 批次结束，汇总各任务 status/result 供主 Agent 续作。",
+        constraints=("须开启 scheduler_enabled", "仅主 Agent", "不输出完整 transcript"),
+    ),
 ]
 
 
@@ -265,6 +282,18 @@ BUILTIN_MODEL_PARAMS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "sys.subagent_destroy": {
         "subagent_id": _p("子 Agent ID", required=True),
+    },
+    "sys.subagent_spawn_batch": {
+        "tasks": _p(
+            "任务列表",
+            "[{type, goal, input?, label?, depends_on?, timeout_ms?, task_key?}, ...]",
+            required=True,
+        ),
+        "wait": _p("提交后立刻等待", "true 时等同 spawn 后立刻 await_batch"),
+    },
+    "sys.subagent_await": {
+        "batch_id": _p("批次 ID", "spawn_batch 返回的 batch_id", required=True),
+        "task_keys": _p("只汇总的 task_key", "可选 JSON 数组，缺省返回整批"),
     },
 }
 

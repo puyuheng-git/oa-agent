@@ -100,7 +100,11 @@ def bind_uploads(
     thread_id: str,
     file_ids: list[str],
 ) -> None:
-    """Mark this employee's unsent uploads as sent. Any miss rolls back the whole call."""
+    """Mark this employee's unsent uploads as sent. Any miss rolls back the whole call.
+
+    已对本会话绑定过的同一批 file_id 视为成功（幂等），避免队列入队 /
+    office remint 二次 handle_message 因 in_message 已为 true 而 404。
+    """
     ids = list(file_ids)
     if len(ids) > _BIND_MAX:
         raise AppError(422, "VALIDATION_ERROR", MSG_TOO_MANY)
@@ -110,6 +114,8 @@ def bind_uploads(
         rows: list[ExportFile] = []
         for file_id in ids:
             row = _row(db, tenant_id=tenant_id, file_id=file_id)
+            if _bound_upload(row, oa=oa, thread_id=thread_id):
+                continue
             if not _unsent_upload(row, oa=oa, thread_id=thread_id):
                 raise _missing()
             rows.append(row)
@@ -147,14 +153,22 @@ def _row(db: Session, *, tenant_id: str, file_id: str) -> ExportFile | None:
     )
 
 
-def _unsent_upload(row: ExportFile | None, *, oa: str, thread_id: str) -> bool:
+def _owned_upload(row: ExportFile | None, *, oa: str, thread_id: str) -> bool:
     return (
         row is not None
         and row.oa == oa
         and row.thread_id == thread_id
         and row.origin == "upload"
-        and row.in_message is False
     )
+
+
+def _unsent_upload(row: ExportFile | None, *, oa: str, thread_id: str) -> bool:
+    # 不用 `is False`：驱动偶发返回 0/1 时身份比较会漏绑
+    return _owned_upload(row, oa=oa, thread_id=thread_id) and not bool(row.in_message)
+
+
+def _bound_upload(row: ExportFile | None, *, oa: str, thread_id: str) -> bool:
+    return _owned_upload(row, oa=oa, thread_id=thread_id) and bool(row.in_message)
 
 
 def _new_ticket(db: Session, seen: set[str]) -> str:

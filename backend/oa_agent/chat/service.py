@@ -180,6 +180,17 @@ def _model(rt: AppRuntime, config: dict, model_id: int | None = None):
     return pairs[0] if pairs else None
 
 
+def _page_l1_model_pairs(rt: AppRuntime, config: dict, runtime_routing: dict) -> list[tuple[object, ModelConfig]]:
+    """L1 摘要模型：page_l1_model_id 优先，否则与路由小模型池一致。"""
+    raw = config.get("page_l1_model_id")
+    if raw is None or raw == "":
+        raw = runtime_routing.get("page_l1_model_id")
+    mid = _parse_model_id(raw)
+    if mid is not None:
+        return _model_pairs(rt, config, model_id=mid)
+    return _router_model_pairs(rt, config, runtime_routing)
+
+
 def _router_model_pairs(rt: AppRuntime, config: dict, runtime_routing: dict) -> list[tuple[object, ModelConfig]]:
     """路由模型候选：router_model_id（发布快照 > runtime 默认）；未配置则 (text, small) 池；都没有为空（回退主模型）。"""
     raw = config.get("router_model_id")
@@ -442,24 +453,33 @@ def guard_message(rt: AppRuntime, session: ChatSession, message: str, client_msg
         raise AppError(409, "DUPLICATE_MESSAGE", "该消息已提交，请勿重复发")
 
 
+def _bind_message_attachments(
+    rt: AppRuntime, session: ChatSession, attachment_ids: list[str] | None,
+) -> list[str]:
+    """把本轮上传标记为已入消息；队列入队与同步发送共用，避免漏绑。"""
+    ids = [fid for fid in (attachment_ids or []) if fid]
+    if not ids:
+        return []
+    from oa_agent.chat.attachment_files import bind_uploads
+
+    with rt.session() as db:
+        bind_uploads(
+            db,
+            tenant_id=rt.tenant_id,
+            oa=session.oa,
+            thread_id=session.thread_id,
+            file_ids=ids,
+        )
+    return ids
+
+
 def handle_message(rt: AppRuntime, session: ChatSession, message: str, correlation_id: str,
                    session_key: str = "", on_delta: Callable[[str], None] | None = None,
                    on_progress: Callable[[dict], None] | None = None,
                    attachment_ids: list[str] | None = None,
                    on_subagent_delta: Callable[[dict], None] | None = None) -> dict:
     """on_delta：回复正文增量；on_progress：RunProgress；on_subagent_delta：子 Agent 思考增量。"""
-    ids = list(attachment_ids or [])
-    if ids:
-        from oa_agent.chat.attachment_files import bind_uploads
-
-        with rt.session() as db:
-            bind_uploads(
-                db,
-                tenant_id=rt.tenant_id,
-                oa=session.oa,
-                thread_id=session.thread_id,
-                file_ids=ids,
-            )
+    ids = _bind_message_attachments(rt, session, attachment_ids)
     _supersede_waiting(rt, session)
     return start_run(
         rt,
@@ -522,6 +542,8 @@ def enqueue_run(rt: AppRuntime, session: ChatSession, message: str, correlation_
     from oa_agent.runtime.run_queue import enqueue, queue_position
     from oa_agent.runtime.run_stream import publish
 
+    # Web SSE / 企微队列路径会直接入队，必须在此绑定；与 handle_message 重复调用时幂等
+    ids = _bind_message_attachments(rt, session, attachment_ids)
     engine = rt.engine
     release = current_release(rt)
     domains = multi_agent.domains_from_config(release.config)
@@ -540,9 +562,9 @@ def enqueue_run(rt: AppRuntime, session: ChatSession, message: str, correlation_
         "rule": "keyword" if domain.name != multi_agent.GENERAL_DOMAIN else "default_general",
         "clarify": False,
     })
-    attachment_data = _attachment_message_data(rt, attachment_ids or [])
-    if attachment_ids:
-        _stamp_upload_run_ids(rt, file_ids=attachment_ids, run_id=rec.run_id, oa=session.oa,
+    attachment_data = _attachment_message_data(rt, ids)
+    if ids:
+        _stamp_upload_run_ids(rt, file_ids=ids, run_id=rec.run_id, oa=session.oa,
                               thread_id=session.thread_id)
     conversation.record_user(
         rt.session, rec, session.channel, message,
@@ -564,7 +586,7 @@ def enqueue_run(rt: AppRuntime, session: ChatSession, message: str, correlation_
         try:
             remember_run(
                 rt, rec.run_id, session_key=session_key, oa=session.oa, thread_id=session.thread_id,
-                channel=session.channel, message=message, attachment_ids=attachment_ids,
+                channel=session.channel, message=message, attachment_ids=ids,
                 correlation_id=correlation_id, parent_run_id=parent_run_id, operator=operator,
             )
         except Exception:  # noqa: BLE001
@@ -671,6 +693,8 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
         )
         return _wait_run_result(rt, info["run_id"])
 
+    # 同步路径（含管理员 retry）也要绑定；与 handle_message 重复调用时幂等
+    ids = _bind_message_attachments(rt, session, attachment_ids)
     engine = rt.engine
     release = current_release(rt)
     domains = multi_agent.domains_from_config(release.config)
@@ -688,9 +712,9 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
         "rule": "keyword" if domain.name != multi_agent.GENERAL_DOMAIN else "default_general",
         "clarify": False,
     })
-    attachment_data = _attachment_message_data(rt, attachment_ids or [])
-    if attachment_ids:
-        _stamp_upload_run_ids(rt, file_ids=attachment_ids, run_id=rec.run_id, oa=session.oa,
+    attachment_data = _attachment_message_data(rt, ids)
+    if ids:
+        _stamp_upload_run_ids(rt, file_ids=ids, run_id=rec.run_id, oa=session.oa,
                               thread_id=session.thread_id)
     conversation.record_user(
         rt.session,
@@ -717,14 +741,14 @@ def start_run(rt: AppRuntime, session: ChatSession, message: str, correlation_id
     if session_key:
         try:
             remember_run(rt, rec.run_id, session_key=session_key, oa=session.oa, thread_id=session.thread_id,
-                         channel=session.channel, message=message, attachment_ids=attachment_ids,
+                         channel=session.channel, message=message, attachment_ids=ids,
                          correlation_id=correlation_id, parent_run_id=parent_run_id, operator=operator)
         except Exception:  # noqa: BLE001 —"只影响之后能否恢"重试，不影响本次对话
             log.exception("保存运行上下文失败：%s", rec.run_id)
     # 同步路径也钉死入队时的 thread，防止后台线程执行期间 session 被其它请求改写
     thread_id = pin_session_thread(session, run_thread_id=rec.thread_id)
     return _drive(rt, rec, session, release.config, tracked,
-                  lambda ctx: engine.invoke(ctx, message, thread_id, attachment_ids=attachment_ids), check=True, on_delta=on_delta,
+                  lambda ctx: engine.invoke(ctx, message, thread_id, attachment_ids=ids), check=True, on_delta=on_delta,
                   domain=domain, message=message, on_subagent_delta=on_subagent_delta)
 
 
@@ -974,6 +998,7 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
             cfg["chat_instructions"] = (extra + "\n" + domain.system_extra).strip() if extra else domain.system_extra
     model = _model(rt, cfg)
     router_pairs = _router_model_pairs(rt, cfg, runtime_routing)
+    page_l1_pairs = _page_l1_model_pairs(rt, cfg, runtime_routing)
     # 构图/历史/导出一律跟 run 线程，不跟员工当前点开的会话
     thread_id = pin_session_thread(
         session,
@@ -999,6 +1024,7 @@ def _build_context(rt: AppRuntime, rec: RunRecorder, session: ChatSession, confi
         model_pairs=_pairs_for(model, _model_pairs(rt, cfg)),
         router_model=router_pairs[0] if router_pairs else None,
         router_model_pairs=router_pairs,
+        page_l1_model_pairs=page_l1_pairs,
         config=cfg,
         skills=skills,
         skill_packs=skill_packs,
@@ -1556,5 +1582,10 @@ def after_cancel(rt: AppRuntime, run: Run, status: str, operator: str, reason: s
 def retry_run(rt: AppRuntime, run: Run, session: ChatSession, ctx: dict, operator: str, correlation_id: str,
               new_run_id_: str) -> dict:
     """以原员工会话重新执行原消息，新运行记 parent_run_id。结果不推送到员工页面（员工侧需重新提问）"""
-    return start_run(rt, session, ctx["message"], correlation_id, session_key=ctx["session_key"],
-                     run_id=new_run_id_, parent_run_id=run.run_id, operator=operator)
+    # 保留原轮附件 id，避免重试时模型侧再次丢文件
+    attachment_ids = list(ctx.get("attachment_ids") or [])
+    return start_run(
+        rt, session, ctx["message"], correlation_id, session_key=ctx["session_key"],
+        run_id=new_run_id_, parent_run_id=run.run_id, operator=operator,
+        attachment_ids=attachment_ids or None,
+    )

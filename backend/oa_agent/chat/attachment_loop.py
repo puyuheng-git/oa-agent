@@ -198,11 +198,19 @@ def _catalog_entry(file: LoadedFile) -> str:
 
 def _full_entry(file: LoadedFile) -> str:
     text = _scrub(file.extracted.text or "")
-    parts = [f"文件编号：{_scrub(file.file_id)}"]
+    parts = [
+        f"文件编号：{_scrub(file.file_id)}",
+        f"文件名：{_visible_name(file.filename)}",
+    ]
     if file.extracted.page_images:
         parts.append(f"已附带{len(file.extracted.page_images)}页页面图，请直接识图阅读单据内容。")
+    elif file.extracted.image_png:
+        parts.append("（图片附件，见配图，请直接识图）")
     if text == "":
-        return "\n".join(parts) if file.extracted.page_images else ""
+        # 无文字时仍保留编号/文件名；有图则提示识图，避免 silent drop
+        if file.extracted.page_images or file.extracted.image_png:
+            return "\n".join(parts)
+        return "\n".join(parts) if (file.filename or "").strip() else ""
     parts.append(text)
     return "\n".join(parts)
 
