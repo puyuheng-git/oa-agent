@@ -1712,10 +1712,13 @@ def _friendly_chat_after_repair(state: TravelState) -> dict:
 def _invoke_decision_json(ctx: RunContext, messages: list, *, on_delta=None, on_reply_emitted=None,
                           text_fallback=None, call_meta=None, on_think=None,
                           node_name: str = "understand") -> dict:
-    """understand / 附件环 / 子 Agent 统一入口：非法 JSON 回灌纠错，耗尽抛 DecisionRepairExhausted。
-    on_think、call_meta 透传到每次 failover/repair（缺省 None，主路径不变）。
-    node_name 缺省 understand；子 Agent 传 subagent。"""
+    """understand / 附件环 / 子 Agent 统一入口：本地 json-repair → 小模型修 JSON → 耗尽抛 DecisionRepairExhausted。
+    on_think、call_meta 透传到每次决策 failover（缺省 None，主路径不变）。
+    node_name 缺省 understand；子 Agent 传 subagent。
+    repair_pairs 用路由/小模型池（router=True），避免再用大模型重想整轮决策。"""
     pairs = ctx.candidates()
+    # 路由池默认 (text, small)；未配置时 candidates(router=True) 会回退主模型
+    repair_pairs = ctx.candidates(router=True) or None
     max_repairs = ctx.num("max_decision_repairs")
 
     def _hook(attempt: int, reason: str) -> None:
@@ -1725,6 +1728,7 @@ def _invoke_decision_json(ctx: RunContext, messages: list, *, on_delta=None, on_
         pairs, messages, ctx.recorder, node_name,
         max_repairs=max_repairs,
         on_repair=_hook,
+        repair_pairs=repair_pairs,
         text_fallback=text_fallback,
         on_delta=on_delta,
         on_reply_emitted=on_reply_emitted,

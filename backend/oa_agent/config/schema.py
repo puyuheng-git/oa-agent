@@ -436,7 +436,7 @@ GROUPS: dict[str, GroupDef] = {
                          "同一逻辑操作允许的重试次数上限。默认 2。",
                          min=0, max=10, unit="次"),
                 FieldDef("max_decision_repairs", "决策修复次数", "int", 2,
-                         "非法 Decision 结构允许自动修复的次数。默认 2。",
+                         "非法 JSON 时：先本地 json-repair，再由小模型修语法的次数上限。默认 2。",
                          min=0, max=5, unit="次"),
                 FieldDef("max_observation_tokens", "Observation 注入字符预算", "int", 24000,
                          "注入模型的 Tool observations 最大字符数。默认 24000。",
