@@ -234,6 +234,14 @@ class DecisionRepairExhausted(ModelCallError):
 
 
 REPAIR_SNIPPET_LIMIT = 500
+# 小模型修 JSON 时需要看完整坏对象；过短会丢 reply 正文
+JSON_FIX_SNIPPET_LIMIT = 12000
+_JSON_FIX_SYSTEM = (
+    "你是 JSON 语法修复器。用户给出的文本本应是单个 JSON 对象，但可能含未转义引号、"
+    "字符串内换行、尾逗号或多余说明文字。"
+    "请只输出修复后的单个 JSON 对象：不要 markdown 代码围栏，不要解释，不要 <think>。"
+    "不得改写对象语义与字段值（仅做语法修复）。"
+)
 
 
 class ReplyStream:
@@ -485,7 +493,7 @@ def _last_model_output(rec: RunRecorder) -> str:
 
 
 def _repair_human_message(reason: str, raw_snippet: str) -> tuple[str, str]:
-    """构造回灌模型的纠错 human 消息；原文经 redact 截断，不把堆栈推给模型。"""
+    """构造回灌决策模型的纠错 human 消息；原文经 redact 截断，不把堆栈推给模型。"""
     from oa_agent.observability.redact import redact
 
     snippet = redact(raw_snippet or "", REPAIR_SNIPPET_LIMIT)
@@ -500,6 +508,46 @@ def _repair_human_message(reason: str, raw_snippet: str) -> tuple[str, str]:
     return ("human", body)
 
 
+def _json_fix_messages(raw_snippet: str) -> list:
+    """小模型修 JSON 的短对话：system 约束 + 脱敏后的坏原文。"""
+    from oa_agent.observability.redact import redact
+
+    snippet = redact(raw_snippet or "", JSON_FIX_SNIPPET_LIMIT)
+    return [
+        ("system", _JSON_FIX_SYSTEM),
+        ("human", snippet or "(空)"),
+    ]
+
+
+def _try_json_fix_with_pairs(
+    repair_pairs: list[tuple[object, ModelConfig]],
+    raw_text: str,
+    rec: RunRecorder,
+    node_name: str,
+) -> dict | None:
+    """用小模型候选把坏输出修成 dict；失败返回 None（不抛，由上层决定是否再试）。"""
+    if not repair_pairs:
+        return None
+    # 修 JSON 不对流式推送给员工，避免把半截修复过程当正文
+    fix_kwargs = {
+        "on_delta": None,
+        "on_think": None,
+        "on_reply_emitted": None,
+        "text_fallback": None,
+        "call_meta": {"call_kind": "json_fix"},
+    }
+    try:
+        return invoke_json_failover(
+            repair_pairs,
+            _json_fix_messages(raw_text),
+            rec,
+            f"{node_name}:json_fix",
+            **fix_kwargs,
+        )
+    except ModelCallError:
+        return None
+
+
 def invoke_json_with_repair(
     pairs: list[tuple[object, ModelConfig]],
     messages: list,
@@ -508,13 +556,17 @@ def invoke_json_with_repair(
     *,
     max_repairs: int = 2,
     on_repair: Callable[[int, str], None] | None = None,
+    repair_pairs: list[tuple[object, ModelConfig]] | None = None,
     **kwargs,
 ) -> dict:
-    """先走 failover；非法 JSON 等协议错误则把纠错消息追加进对话再试，最多 max_repairs 次。
+    """先走 failover（解析含本地 json-repair）；非法 JSON 时优先小模型修，再回灌决策模型。
+    repair_pairs：JSON 修复专用候选（通常 text/small）；空则跳过小模型，只回灌决策模型。
+    有 repair_pairs 时只让小模型重试，不再无意义地重跑决策模型。
     提供方错误不走格式纠错。正文已流式输出则不再纠错（避免重复推送）。
-    on_think、call_meta 经 kwargs 透传到每一次 failover（缺省 None）。"""
+    on_think、call_meta 经 kwargs 透传到每一次决策 failover（缺省 None）。"""
     msgs = list(messages)
     repairs = 0
+    budget = max(0, int(max_repairs))
     while True:
         try:
             return invoke_json_failover(pairs, msgs, rec, node_name, **kwargs)
@@ -524,7 +576,38 @@ def invoke_json_with_repair(
                 raise
             if exc.reply_emitted:
                 raise
-            if repairs >= max(0, int(max_repairs)):
+            last_exc = exc
+            # 有小模型：在预算内反复修语法；修不成再抛耗尽（不重跑决策）
+            if repair_pairs:
+                while repairs < budget:
+                    repairs += 1
+                    raw = _last_model_output(rec)
+                    if on_repair is not None:
+                        try:
+                            on_repair(repairs, str(last_exc))
+                        except Exception:  # noqa: BLE001 — 进度回调失败不挡纠错
+                            pass
+                    try:
+                        rec.event(
+                            "decision_repair",
+                            node_name=node_name,
+                            status="running",
+                            metadata={
+                                "attempt": repairs,
+                                "reason": str(last_exc)[:200],
+                                "via": "small_model",
+                            },
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    fixed = _try_json_fix_with_pairs(repair_pairs, raw, rec, node_name)
+                    if fixed is not None:
+                        return fixed
+                exhausted = DecisionRepairExhausted(str(last_exc))
+                exhausted.reply_emitted = bool(last_exc.reply_emitted)
+                raise exhausted from last_exc
+            # 无小模型候选：回灌决策模型（兼容旧路径与单测）
+            if repairs >= budget:
                 exhausted = DecisionRepairExhausted(str(exc))
                 exhausted.reply_emitted = bool(exc.reply_emitted)
                 raise exhausted from exc
@@ -540,7 +623,11 @@ def invoke_json_with_repair(
                     "decision_repair",
                     node_name=node_name,
                     status="running",
-                    metadata={"attempt": repairs, "reason": str(exc)[:200]},
+                    metadata={
+                        "attempt": repairs,
+                        "reason": str(exc)[:200],
+                        "via": "decision_reprompt",
+                    },
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -845,22 +932,44 @@ def _iter_json_objects(text: str):
         i = j + 1 if depth == 0 else i + 1
 
 
+def _loads_dict(candidate: str) -> dict | None:
+    """严格 loads；失败再用 json-repair 本地修。修复结果须为非空 dict，避免把垃圾修成 {}。"""
+    try:
+        value = json.loads(candidate)
+    except ValueError:
+        value = None
+    if isinstance(value, dict):
+        return value
+    try:
+        from json_repair import repair_json
+
+        repaired = repair_json(candidate, return_objects=True)
+    except Exception:  # noqa: BLE001 — 修复库异常视为修失败
+        return None
+    if isinstance(repaired, dict) and repaired:
+        return repaired
+    return None
+
+
 def _parse_json_objects(text: str) -> dict | None:
     last: dict | None = None
     for candidate in _iter_json_objects(text or ""):
-        try:
-            value = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(value, dict):
+        value = _loads_dict(candidate)
+        if value is not None:
             last = value
     return last
 
 
 def _parse_json(text: str) -> dict | None:
-    """解析模型 JSON：优先取 `</think>` 之外的对象；没有则回退到全文最后一个合法对象。"""
+    """解析模型 JSON：优先取 `</think>` 之外的对象；没有则回退到全文最后一个合法对象。
+    每个候选先严格 loads，失败再 json-repair 本地修。
+    未转义引号可能打乱花括号扫描时，再对去 think 后的全文做一次本地修。"""
     without_think = _THINK_BLOCK_RE.sub("", text or "")
     parsed = _parse_json_objects(without_think)
     if parsed is not None:
         return parsed
-    return _parse_json_objects(text)
+    parsed = _parse_json_objects(text)
+    if parsed is not None:
+        return parsed
+    body = without_think.strip() or (text or "").strip()
+    return _loads_dict(body) if body else None
