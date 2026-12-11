@@ -123,6 +123,7 @@ class AppRuntime:
             execute=lambda run_id, meta: chat_service.execute_run(self, run_id, meta),
             max_concurrent=lambda: int(self.setting("runtime", "max_concurrent_runs")),
             slot_ttl=lambda: max(60, int(self.setting("runtime", "run_timeout_seconds")) * 2),
+            worker_threads=lambda: int(self.setting("runtime", "run_worker_threads")),
         )
         worker.start()
         self.run_worker = worker

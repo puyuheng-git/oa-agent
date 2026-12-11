@@ -27,5 +27,6 @@ frontend/dist/
 .superpowers/
 .ui-shots/
 docs/
+openspec/
 
 runtime/wizard-temp/
